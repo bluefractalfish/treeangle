@@ -14,11 +14,12 @@ import re
 import shutil
 import math
 import random 
+import xml.etree.ElementTree as ET
 
 import numpy as np 
 from osgeo import gdal 
 
-from qgis.PyQt.QtCore import Qt, QObject, QPointF, QMetaType, QTimer, pyqtSignal
+from qgis.PyQt.QtCore import Qt, QObject, QPointF, QRectF, QMetaType, QTimer, pyqtSignal
 from qgis.PyQt.QtGui import QColor, QImage, QPainter, QPen 
 from qgis.PyQt.QtWidgets import (
         QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
@@ -29,10 +30,10 @@ from qgis.PyQt.QtWidgets import (
 from qgis.core import(
         Qgis, QgsProject, QgsRasterLayer, QgsSettings, QgsVectorLayer, 
             QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsFeature,
-    QgsField, QgsGeometry, QgsPointXY, QgsSpatialIndex, QgsVectorFileWriter, )
+    QgsField, QgsGeometry, QgsPointXY, QgsRectangle, QgsSpatialIndex, QgsVectorFileWriter, )
 
-from .geometry import Kite, Point
-ROLES = ["base", "tip", "left", "right"]
+from .landmarks import LINK_FIELD, ROLES, TreePose, uses_named_roles
+from .splits import split_groups
 SKELETON = [[1, 3], [3, 2], [2, 4], [4, 1]]
 
 ################ SAMPLE HELPERS ###################################################################
@@ -66,7 +67,8 @@ def crop_window(points,
                 fraction=0.15,
                 minimum=16,
                 fixed_size=None,
-                square=False):
+                square=False,
+                fixed_height=None):
 
     box = pixel_bbox([world_to_pixel(p, transform) for p in points])
     xmin, ymin, xmax, ymax = box
@@ -83,10 +85,11 @@ def crop_window(points,
         right, bottom = min(raster_width, requested[2]), min(raster_height, requested[3])
     else:
         needed = max(requested[2] - requested[0], requested[3] - requested[1])
-        size = int(fixed_size) if fixed_size is not None else min(needed, raster_width, raster_height)
-        left = max(0, min(raster_width - size, (requested[0] + requested[2] - size) // 2))
-        top = max(0, min(raster_height - size, (requested[1] + requested[3] - size) // 2))
-        right, bottom = left + size, top + size 
+        width = int(fixed_size) if fixed_size is not None else min(needed, raster_width, raster_height)
+        height = int(fixed_height) if fixed_size is not None and fixed_height is not None else width
+        left = max(0, min(raster_width - width, (requested[0] + requested[2] - width) // 2))
+        top = max(0, min(raster_height - height, (requested[1] + requested[3] - height) // 2))
+        right, bottom = left + width, top + height
 
     return [left, top, right - left, bottom - top], (
         left > requested[0] or top > requested[1] or
@@ -104,19 +107,29 @@ def bbox_ring(box):
     return [[left, top], [right, top], [right, bottom], [left, bottom], [left, top]]
 
 
-def pixel_label(points, polygon, transform, width, height):
-    keypoints = [world_to_pixel(p, transform) for p in points]
-    ring = [world_to_pixel(p, transform) for p in polygon]
+def pixel_label(points, ring, transform, width, height, visibility=None, named_roles=False):
+    keypoints = [world_to_pixel(p, transform) if p is not None else None for p in points]
+    ring_px = [world_to_pixel(p, transform) for p in ring]
+    return label_from_pixels(keypoints, ring_px, width, height, visibility, named_roles)
+
+
+def label_from_pixels(keypoints, ring, width, height, visibility=None, named_roles=False):
     full_box = pixel_bbox(ring)
     clipped_box = [max(0.0, full_box[0]), max(0.0, full_box[1]),
                    min(float(width), full_box[2]), min(float(height), full_box[3])]
-    tol = 1e-6 
-    inside = lambda p: -tol <= p[0] <= width + tol and -tol <= p[1] <= height + tol
+    def inside(p):
+        return p is not None and -1e-6 <= p[0] <= width + 1e-6 and -1e-6 <= p[1] <= height + 1e-6
+    truncated = not all(inside(p) for p in ring)
+    if named_roles and truncated:
+        clipped = polygon(ring).clipped(QgsRectangle(0, 0, width, height))
+        bbox = clipped.boundingBox()
+        clipped_box = ([bbox.xMinimum(), bbox.yMinimum(), bbox.xMaximum(), bbox.yMaximum()]
+                       if clipped.area() > 0 else [0, 0, 0, 0])
     return {"bbox_xyxy_px": clipped_box, "bbox_unclipped_xyxy_px": full_box,
             "polygon_px": ring, "keypoints_px_p0_p1_p2_p3": keypoints,
-            "keypoints_inside_image": [inside(p) for p in keypoints],
-            "truncated": not all(inside(p) for p in ring)}
-
+            "keypoints_inside_image": [inside(p) for p in keypoints], "truncated": truncated,
+            "source_visibility": list(visibility) if visibility is not None else [2 if p is not None else 0 for p in keypoints],
+            "named_roles": named_roles}
 
 
 def png_dimensions(width, height, maximum):
@@ -126,7 +139,7 @@ def png_dimensions(width, height, maximum):
 
 def crown_order(points, canonicalize):
     """left is left while looking from base to tip (pixel y increases down)"""
-    if not canonicalize:
+    if not canonicalize or any(p is None for p in points):
         return [0, 1, 2, 3]
     (x0, y0), (x1, y1), left, right = points
     side = lambda p: (x1 - x0) * (p[1] - y0) - (y1 - y0) * (p[0] - x0)
@@ -138,13 +151,13 @@ def coco_annotation(label, image_id, annotation_id, native_size, png_size, canon
     width, height = native_size
     sx, sy = png_size[0] / width, png_size[1] / height
     points = label["keypoints_px_p0_p1_p2_p3"]
-    order = crown_order(points, canonicalize)
+    order = crown_order(points, canonicalize and not label.get("named_roles"))
+    visibility = label.get("source_visibility", (2, 2, 2, 2))
     keypoints = []
     for i in order:
-        x, y = points[i]
-        if label["keypoints_inside_image"][i]:
-            # Only floating-point tolerance is clamped; genuinely outside points stay missing.
-            keypoints.extend([min(width, max(0, x)) * sx, min(height, max(0, y)) * sy, 2])
+        if label["keypoints_inside_image"][i] and visibility[i]:
+            x, y = points[i]
+            keypoints.extend([min(width, max(0, x)) * sx, min(height, max(0, y)) * sy, visibility[i]])
         else:
             keypoints.extend([0, 0, 0])
     x0, y0, x1, y1 = label["bbox_xyxy_px"]
@@ -164,48 +177,11 @@ def new_coco():
                             "keypoints": ROLES, "skeleton": SKELETON}]}
 
 
-def split_groups(samples):
-    """group crops sharing source pixels or a tree; never split a group for evaluation."""
-    parents = list(range(len(samples)))
-
-    def root(i):
-        while parents[i] != i:
-            parents[i] = parents[parents[i]]
-            i = parents[i]
-        return i
-
-    def join(a, b):
-        parents[root(b)] = root(a)
-
-    seen, active = {}, []
-    for i in sorted(range(len(samples)), key=lambda n: samples[n]["window"][0]):
-        x, y, width, height = samples[i]["window"]
-        # Samples left of this window can no longer overlap a future window.
-        active = [j for j in active
-                  if samples[j]["window"][0] + samples[j]["window"][2] > x]
-        for j in active:
-            _, other_y, _, other_height = samples[j]["window"]
-            if y < other_y + other_height and other_y < y + height:
-                join(i, j)
-        active.append(i)
-
-        # shared trees and all samples of a chosen null polygon stay together 
-        keys = [("tree", link["tree_id"]) for link in samples[i].get("annotations", [])]
-        if "region_id" in samples[i]:
-            keys.append(("region", samples[i]["region_id"]))
-        for key in keys:
-            if key in seen:
-                join(i, seen[key])
-            else:
-                seen[key] = i
-
-    return [f"group_{root(i):06d}" for i in range(len(samples))]
-
-def stretch_rgb(arrays, valid, ranges):
-    import numpy as np
+def stretch_bands(arrays, valid, ranges):
     channels = []
     for data, (low, high) in zip(arrays, ranges):
-        scaled = (data.astype(np.float64) - low) * (255.0 / (high - low))
+        factor = 255.0 / (high - low) if high > low else 0.0
+        scaled = (data.astype(np.float64) - low) * factor
         scaled = np.where(valid & np.isfinite(scaled), scaled, 0)
         channels.append(np.rint(np.clip(scaled, 0, 255)).astype(np.uint8))
     return np.ascontiguousarray(np.stack(channels, axis=-1))
@@ -230,6 +206,10 @@ class Tree:
     source_layer: str
     source_fid: int
     input_crs: str
+    visibility: tuple
+    named_roles: bool
+    kite: object
+    explicit_box: bool
 
 
 def plain(value):
@@ -274,42 +254,52 @@ def open_raster(raster):
 
 def tree_from_feature(feature, layer, transform):
     """ take qgis feature and convert into Tree class """ 
-    attrs = {name: plain(feature[name]) for name in layer.fields().names()}
+    attrs = {name: plain(feature[name]) for name in layer.fields().names() if name != LINK_FIELD}
     tree_id = str(attrs.get("tree_id") or "").strip()
 
     if not tree_id: 
         raise ValueError(f"missing tree_id in {layer.name()}, feature {feature.id()} ")
-    points = [[float(attrs[f"p{i}_{a}"]) for a in "xy"] for i in range(4)]
-    pixel_bbox(points)  # Reject NaN/Infinity before asking geometry libraries to use them.
-    shape = feature.geometry()
-    parts = shape.asMultiPolygon() if shape.isMultipart() else [shape.asPolygon()]
-    vertices = sorted((p.x(), p.y()) for p in parts[0][0][:-1])
-    if any(math.dist(a, b) > 1e-7 for a, b in zip(vertices, sorted(points))):
-        raise ValueError(f"{tree_id}: geometry and P0–P3 fields disagree")
-
-    mapped = [transform.transform(QgsPointXY(*p)) for p in points]
-    points = [[p.x(), p.y()] for p in mapped]
-    Kite(*(Point(*p) for p in points)).validate()
-    ring = [points[i] for i in (0, 2, 1, 3, 0)]
+    pose = TreePose.from_feature(feature)
+    if pose.box is None:
+        shape = feature.geometry()
+        parts = shape.asMultiPolygon() if shape.isMultipart() else [shape.asPolygon()]
+        if not parts or not parts[0]:
+            raise ValueError(f"EMPTY KITE GEOMETRY FOR {tree_id}")
+        vertices = sorted((p.x(), p.y()) for p in parts[0][0][:-1])
+        clicked = sorted((p.x(), p.y()) for p in pose.points)
+        if len(vertices) != len(clicked) or any(math.dist(a, b) > 1e-7 for a, b in zip(vertices, clicked)):
+            raise ValueError(f"KITE GEOMETRY AND LANDMARK FIELDS DISAGREE FOR {tree_id}")
+    mapped = pose.transformed(transform)
+    geometry = mapped.footprint()
+    ring = [[p.x(), p.y()] for p in geometry.asPolygon()[0]]
+    points = [[p.x(), p.y()] if p is not None else None for p in mapped.points]
     key = re.sub(r"[^A-Za-z0-9_-]", "_", tree_id)
-    return Tree(tree_id, key, points, ring, polygon(ring), attrs,
-                layer.source(), int(feature.id()), layer.crs().toWkt())
+    # roboflow infers splits from words anywhere in a filename, including custom tree ids
+    key = re.sub(r"(?=train|valid|test).", r"\g<0>~", key, flags=re.IGNORECASE)
+    return Tree(tree_id, key, points, ring, geometry, attrs, layer.source(), int(feature.id()),
+                layer.crs().toWkt(), mapped.visibility,
+                uses_named_roles(mapped, feature),
+                mapped.kite(), mapped.box is not None)
 
 
 
 def collect_null_areas(project, options, raster_crs, transform, source):
     layer = project.mapLayer(options.sample_area_layer_id)
+
     if not isinstance(layer, QgsVectorLayer) or not layer.isValid():
         raise ValueError("choose a valid null-area polygon layer")
 
-    if layer.selectedFeatureCount() == 0:
-        raise ValueError(
-            "select one or more polygons in the null-area layer "
-            "before exporting."
-        )
+    features = (
+        layer.getSelectedFeatures()
+        if layer.selectedFeatureCount() > 0
+        else layer.getFeatures()
+    )
+
     mapper = QgsCoordinateTransform(layer.crs(), raster_crs, project)
-    areas, size = [], options.fixed_size 
-    for feature in layer.getSelectedFeatures():
+    areas = []
+    width, height = options.fixed_dimensions
+
+    for feature in features:
         shape = QgsGeometry(feature.geometry())
         shape.transform(mapper)
         xmin, ymin, xmax, ymax = pixel_bbox([
@@ -317,8 +307,8 @@ def collect_null_areas(project, options, raster_crs, transform, source):
         bounds = (
                   max(0, math.ceil(xmin)),
                   max(0, math.ceil(ymin)), 
-                  min(source.RasterXSize - size, math.floor(xmax-size)), 
-                  min(source.RasterYSize - size, math.floor(ymax-size))
+                  min(source.RasterXSize - width, math.floor(xmax - width)),
+                  min(source.RasterYSize - height, math.floor(ymax - height))
                   ) 
         if bounds[0] <= bounds[2] and bounds[1] <= bounds[3]:
             areas.append(
@@ -333,14 +323,14 @@ def collect_null_areas(project, options, raster_crs, transform, source):
                         })
     return sorted(areas, key=lambda area: area["region_id"])
 
-def collect_trees(project, options, raster_crs):
+def collect_trees(project, options, raster_crs, *, allow_edits=False):
     trees, targets, ids, keys, sources = [], [], set(), set(), set()
     index = QgsSpatialIndex()
     for layer_id in options.kite_layer_ids:
         layer = project.mapLayer(layer_id)
         if not is_export_source(layer) or not layer.crs().isValid():
             raise ValueError("a chosen kite layer is missing, invalid, or has no CRS")
-        if layer.isEditable():
+        if layer.isEditable() and not allow_edits:
             raise ValueError(f"save edits and turn editing off for {layer.name()!r}")
         if layer.source() in sources:
             raise ValueError("the same data source is selected twice. choose only one copy")
@@ -372,7 +362,7 @@ def collect_trees(project, options, raster_crs):
         targets = targets[:options.limit]
     return trees, targets, index
 
-def read_rgb_arrays(dataset, bands, size):
+def read_band_arrays(dataset, bands, size):
     width, height = size
     valid = np.ones((height, width), dtype=bool)
     arrays = []
@@ -380,23 +370,34 @@ def read_rgb_arrays(dataset, bands, size):
         band = dataset.GetRasterBand(number)
         array = band.ReadAsArray(buf_xsize=width, buf_ysize=height)
         mask = band.GetMaskBand().ReadAsArray(buf_xsize=width, buf_ysize=height)
+        if array is None or mask is None:
+            raise OSError(f"COULD NOT READ BAND {number} OR ITS VALIDITY MASK")
+        if np.iscomplexobj(array):
+            array = np.abs(array)
         valid &= (mask > 0) & np.isfinite(array)
         arrays.append(array)
     return arrays, valid
 
-def display_ranges(source, options):
-
+def display_ranges(source, options, *, bands=None):
+    bands = options.png_bands if bands is None else bands
+    if max(bands) > source.RasterCount:
+        raise ValueError(f"SELECTED BAND EXCEEDS THE RASTER BAND COUNT ({source.RasterCount})")
     if options.stretch == "byte":
-        return [[0.0, 255.0] for _ in range(3)]
+        return [[0.0, 255.0] for _ in bands]
     size = png_dimensions(source.RasterXSize, source.RasterYSize, 1024)
-    arrays, valid = read_rgb_arrays(source, options.rgb_bands, size)
+    arrays, valid = read_band_arrays(source, bands, size)
+    if not valid.any():
+        if options.separate_bands:
+            # other native bands can contain data even when the preview channels have no joint coverage
+            return [[0.0, 255.0] for _ in bands]
+        raise ValueError("NO VALID PIXELS IN THE SELECTED BANDS FOR THE PERCENTILE STRETCH")
     ranges = []
     for array in arrays:
         low, high = map(float, np.percentile(array[valid], [2, 98]))
         ranges.append([low, high if high > low else low + 1.0])
     return ranges
 
-def offset_window(center_x, center_y, size, minimum, maximum, rng,):
+def offset_window(center_x, center_y, size, minimum, maximum, rng, *, height=None):
 
     angle = rng.uniform(0.0, math.tau)
 
@@ -408,9 +409,10 @@ def offset_window(center_x, center_y, size, minimum, maximum, rng,):
     shifted_y = center_y + radius * math.sin(angle)
 
     left = round(shifted_x - size / 2)
-    top = round(shifted_y - size / 2)
+    height = size if height is None else height
+    top = round(shifted_y - height / 2)
 
-    return [left, top, size, size]
+    return [left, top, size, height]
 
 def make_sample(target, 
                 trees,
@@ -422,6 +424,7 @@ def make_sample(target,
                 used_windows, 
                 rng, 
                 kind="centered", 
+                preview_clipped=False,
                 ):
     """ builds one centered or offset sample of the raster 
     corresponding to target tree return None when center crop was already exported 
@@ -440,14 +443,15 @@ def make_sample(target,
             options.padding_fraction,
             options.min_padding_pixels,
             options.fixed_size if options.crop_mode == "fixed" else None,
-            square=options.crop_mode == "square", 
+            square=options.crop_mode == "square",
+            fixed_height=options.fixed_height,
             )
         attempts = 1 
     else:
         if options.crop_mode != "fixed":
             raise ValueError("offset sampling requires fixed crop window")
 
-        size = options.fixed_size
+        width, height = options.fixed_dimensions
 
         # locate trees bounding box in source pixels 
         x0, y0, x1, y1 = pixel_bbox([
@@ -466,10 +470,10 @@ def make_sample(target,
             window = offset_window(
                     center_x, 
                     center_y, 
-                    size, 
+                    width,
                     options.offset_min_px, 
                     options.offset_max_px, 
-                    rng
+                    rng, height=height
                     )
 
 
@@ -507,9 +511,7 @@ def make_sample(target,
             label = pixel_label(
                     tree.points,
                     tree.ring,
-                    crop_transform,
-                    width,
-                    height
+                    crop_transform, width, height, tree.visibility, tree.named_roles
                     )
             x0, y0, x1, y1 = label["bbox_xyxy_px"]
             if x1 > x0 and y1 > y0:
@@ -519,7 +521,7 @@ def make_sample(target,
                         )
                 nearby.append((number, label))
         target_labels = [label for _, label in nearby if label["is_target"]]
-        require_whole_target = (kind == "centered" or not options.allow_partial_trees)
+        require_whole_target = not preview_clipped if kind == "centered" else not options.allow_partial_trees
 
         if require_whole_target:
             if (len(target_labels) != 1 
@@ -554,7 +556,7 @@ def make_null_sample(areas,
                      used_windows, 
                      rng 
                      ):
-    size = options.fixed_size 
+    width, height = options.fixed_dimensions
     weights = [
                 (a["bounds"][2] - a["bounds"][0] + 1) * 
                 (a["bounds"][3] - a["bounds"][1] + 1) for a in areas
@@ -563,13 +565,13 @@ def make_null_sample(areas,
         area = rng.choices(areas, weights=weights, k=1)[0]
         xmin, ymin, xmax, ymax = area["bounds"]
         left, top = rng.randint(xmin, xmax), rng.randint(ymin, ymax)
-        window = [left, top, size, size]
+        window = [left, top, width, height]
         if tuple(window) in used_windows:
             continue 
         crop_transform = shifted_transform(transform, left, top)
         corners = [
                 pixel_to_world(p, crop_transform) 
-                for p in bbox_ring([0, 0, size, size ])
+                for p in bbox_ring([0, 0, width, height])
                 ]
         footprint = polygon(corners) 
         if not area["geometry"].contains(footprint):
@@ -579,8 +581,8 @@ def make_null_sample(areas,
                 for n in index.intersects(footprint.boundingBox())
                 ):
             continue 
-        valid = np.ones((size, size), dtype=bool)
-        for number in set(options.rgb_bands):
+        valid = np.ones((height, width), dtype=bool)
+        for number in set(options.png_bands):
             band = source.GetRasterBand(number)
             data = band.ReadAsArray(*window)
             mask = band.GetMaskBand().ReadAsArray(*window)
@@ -591,7 +593,7 @@ def make_null_sample(areas,
             
         if not valid.all(): 
             continue 
-        return {"sample_id": f"null_{left}_{top}_{size}_{size}", "sample_kind": "null",
+        return {"sample_id": f"null_{left}_{top}_{width}_{height}", "sample_kind": "null",
                 "target_tree_id": "", "region_id": area["region_id"],
                 "region_attributes": area["attributes"], "window": window,
                 "geotransform": crop_transform, "corners": corners,
@@ -618,46 +620,198 @@ def sample_tags(sample, fields, export_id):
                 for tag in tags
             }
         )
-def write_tiff(source, path, sample):
-    image = gdal.Translate(str(path), source, options=gdal.TranslateOptions(
-        format="GTiff", srcWin=sample["window"], overviewLevel="NONE", strict=True,
-        creationOptions=["COMPRESS=DEFLATE", "TILED=YES", "BIGTIFF=IF_SAFER"]))
-    image.FlushCache()
+
+
+def rotated_sample(sample, degrees):
+    """describe a clockwise rotation on the same source footprint."""
+    width, height = sample["window"][2:]
+    transform = sample["geotransform"]
+    variant = dict(sample, rotation_clockwise=degrees, tif_size=[width, height])
+    if not degrees:
+        return variant
+    # map original pixel edges directly into the rotated image
+    pixels = {90: (height, 0, -1, 0, 1, 0),
+              180: (width, -1, 0, height, 0, -1),
+              270: (0, 0, 1, width, -1, 0)}[degrees]
+    for _ in range(degrees // 90):
+        x, a, b, y, d, e = transform
+        # the old bottom left becomes the new top left, using continuous pixel edges
+        transform = [x + height * b, -b, a, y + height * e, -e, d]
+        width, height = height, width
+
+    nearby = []
+    for number, original in sample["nearby"]:
+        points = [pixel_to_world(p, pixels) if p is not None else None for p in original["keypoints_px_p0_p1_p2_p3"]]
+        ring = [pixel_to_world(p, pixels) for p in original["polygon_px"]]
+        label = label_from_pixels(points, ring, width, height, original.get("source_visibility"), original.get("named_roles", False))
+        label.update(tree_id=original["tree_id"], is_target=original["is_target"])
+        nearby.append((number, label))
+    variant.update(sample_id=f"{sample['sample_id']}_r{degrees}", geotransform=transform,
+                   corners=[pixel_to_world(p, transform) for p in bbox_ring([0, 0, width, height])],
+                   nearby=nearby, tif_size=[width, height])
+    return variant
+
+
+TIFF_OPTIONS = ["COMPRESS=DEFLATE", "TILED=YES", "BIGTIFF=IF_SAFER"]
+
+
+def copy_band_calibration(source, destination):
+    destination.SetDescription(source.GetDescription())
+    destination.SetUnitType(source.GetUnitType())
+    if source.GetScale() is not None:
+        destination.SetScale(source.GetScale())
+    if source.GetOffset() is not None:
+        destination.SetOffset(source.GetOffset())
+    imagery = source.GetMetadata("IMAGERY")
+    if imagery:
+        destination.SetMetadata(imagery, "IMAGERY")
+
+
+def native_crop(source, window, single_band=None, *, path=None):
+    """read the native window, preserving the selected band's validity mask."""
+    mask = "auto"
+    dtype = gdal.GDT_Unknown
+    if single_band is not None:
+        selected = source.GetRasterBand(single_band)
+        dtype = selected.DataType
+        flags = selected.GetMaskFlags()
+        if flags == 0 or flags & gdal.GMF_ALPHA:
+            mask = f"mask,{single_band}"
+    image = gdal.Translate(str(path) if path else "", source, options=gdal.TranslateOptions(
+        format="GTiff" if path else "MEM", srcWin=window, overviewLevel="NONE", strict=True, outputType=dtype,
+        bandList=[single_band] if single_band is not None else None, maskBand=mask,
+        creationOptions=TIFF_OPTIONS if path else []))
+    if image is None:
+        raise OSError("COULD NOT READ THE NATIVE CROP" if path is None else f"COULD NOT WRITE GEOTIFF {path.name}")
+    if single_band is not None:
+        copy_band_calibration(selected, image.GetRasterBand(1))
     return image
 
 
-def make_png(crop, options, ranges):
+def write_tiff(source, path, sample, single_band=None):
+    image = native_crop(source, sample["window"], single_band, path=path)
+    if image.FlushCache() not in (None, gdal.CE_None):
+        raise OSError(f"COULD NOT FLUSH GEOTIFF {path.name}")
+    return image
+
+
+def write_band_stack(directory, key, source):
+    """reference the aligned native bands by relative filename on their exact pixel grid."""
+    stack = None
+    for number in range(1, source.RasterCount + 1):
+        name = f"{key}.tb{number:02d}.tif"
+        template = gdal.Translate("", str(directory / name), format="VRT")
+        if template is None:
+            raise OSError(f"COULD NOT BUILD A VIRTUAL RASTER FOR {name}")
+        original = source.GetRasterBand(number)
+        template_band = template.GetRasterBand(1)
+        copy_band_calibration(original, template_band)
+        template_band.SetColorInterpretation(original.GetColorInterpretation())
+        root = ET.fromstring(template.GetMetadata("xml:VRT")[0])
+        band = root.find("VRTRasterBand")
+        root.remove(band)
+        band.set("band", str(number))
+        # each component can carry its own validity mask
+        mask = root.find("MaskBand")
+        if mask is not None:
+            root.remove(mask)
+            band.append(mask)
+        for filename in band.iter("SourceFilename"):
+            filename.set("relativeToVRT", "1")
+            filename.text = name
+        if stack is None:
+            stack = root
+        stack.append(band)
+    ET.ElementTree(stack).write(directory / f"{key}.vrt", encoding="utf-8", xml_declaration=True)
+
+
+def write_rotated_tiff(crop, path, sample):
+    width, height = sample["tif_size"]
+    turns = -sample["rotation_clockwise"] // 90
+    output = gdal.GetDriverByName("GTiff").Create(
+        str(path), width, height, crop.RasterCount, crop.GetRasterBand(1).DataType, TIFF_OPTIONS)
+    if output is None:
+        raise OSError(f"COULD NOT CREATE ROTATED GEOTIFF {path.name}")
+
+    def rotate_band(source, destination):
+        data = source.ReadAsArray()
+        if data is None or destination.WriteArray(np.ascontiguousarray(np.rot90(data, turns))) != gdal.CE_None:
+            raise OSError(f"COULD NOT ROTATE RASTER BAND IN {path.name}")
+
+    try:
+        output.SetGeoTransform(sample["geotransform"])
+        output.SetProjection(crop.GetProjectionRef())
+        output.SetMetadata(crop.GetMetadata())
+        for number in range(1, crop.RasterCount + 1):
+            source = crop.GetRasterBand(number)
+            band = output.GetRasterBand(number)
+            band.SetMetadata(source.GetMetadata())
+            copy_band_calibration(source, band)
+            band.SetColorInterpretation(source.GetColorInterpretation())
+            if source.GetColorTable() is not None:
+                band.SetColorTable(source.GetColorTable())
+            if source.GetNoDataValue() is not None:
+                band.SetNoDataValue(source.GetNoDataValue())
+            rotate_band(source, band)
+
+            # nodata and alpha masks follow their data bands automatically
+            flags = source.GetMaskFlags()
+            if flags == 0 or (flags == gdal.GMF_PER_DATASET and number == 1):
+                if band.CreateMaskBand(flags) != gdal.CE_None:
+                    raise OSError(f"COULD NOT CREATE VALIDITY MASK IN {path.name}")
+                rotate_band(source.GetMaskBand(), band.GetMaskBand())
+        if output.FlushCache() not in (None, gdal.CE_None):
+            raise OSError(f"COULD NOT FLUSH ROTATED GEOTIFF {path.name}")
+    finally:
+        output = None
+
+
+def make_png(crop, options, ranges, *, bands=None):
     size = png_dimensions(crop.RasterXSize, crop.RasterYSize, options.png_max_size)
-    arrays, valid = read_rgb_arrays(crop, options.rgb_bands, size)
-    rgb = stretch_rgb(arrays, valid, ranges)
-    raw = rgb.tobytes()
-    image = QImage(raw, size[0], size[1], size[0] * 3, QImage.Format.Format_RGB888).copy()
+    # the selected source band is band one in a single-band geotiff
+    if bands is None:
+        bands = options.rgb_bands if options.single_band is None else (1,)
+    arrays, valid = read_band_arrays(crop, bands, size)
+    return png_from_arrays(arrays, valid, ranges)
+
+
+def png_from_arrays(arrays, valid, ranges):
+    pixels = stretch_bands(arrays, valid, ranges)
+    height, width, channels = pixels.shape
+    image_format = QImage.Format.Format_Grayscale8 if channels == 1 else QImage.Format.Format_RGB888
+    image = QImage(pixels.tobytes(), width, height, width * channels, image_format).copy()
     return image, float(valid.mean())
 
 
 def write_png(image, path):
     if not image.save(str(path), "PNG"):
-        raise RuntimeError(f"could not save {path.name}")
+        raise OSError(f"COULD NOT SAVE {path.name}")
 
 
-def draw_review(image, annotations):
+def draw_review(image, annotations, *, all_boxes=False):
     review = image.copy()
+    gray = image.format() == QImage.Format.Format_Grayscale8
+    # a dark outline and a light center keep marks visible on bright and dark bands
+    strokes = (("black", 3, 1), ("white", 1, 0)) if gray else (("red", 1, 0),)
     painter = QPainter(review)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     try:
-        for ann in annotations:
-            points = [ann["keypoints"][i:i + 3] for i in range(0, 12, 3)]
-            painter.setPen(QPen(QColor("red"), 1))
-            for a, b in ((0, 2), (2, 1), (1, 3), (3, 0)):
-                if points[a][2] and points[b][2]:
-                    painter.drawLine(QPointF(*points[a][:2]), QPointF(*points[b][:2]))
-            for name, (x, y, visible) in zip(("base", "tip", "left", "right"), points):
-                if visible:
-                    painter.drawEllipse(QPointF(x, y), 3, 3)
-                    painter.drawText(QPointF(x + 4, y - 4), name)
-            painter.setPen(QPen(QColor("red"), 1))
-            if points[0][2] and points[1][2]:
-                painter.drawLine(QPointF(*points[0][:2]), QPointF(*points[1][:2]))
+        for color, width, shadow in strokes:
+            painter.setPen(QPen(QColor(color), width))
+            for ann in annotations:
+                points = [ann["keypoints"][i:i + 3] for i in range(0, 12, 3)]
+                if all_boxes or ann["num_keypoints"] < 4:
+                    painter.drawRect(QRectF(*ann["bbox"]))
+                for a, b in ((0, 2), (2, 1), (1, 3), (3, 0), (0, 1)):
+                    if points[a][2] and points[b][2]:
+                        painter.drawLine(QPointF(*points[a][:2]), QPointF(*points[b][:2]))
+                for name, (x, y, visible) in zip(ROLES, points):
+                    if visible:
+                        if visible == 1:
+                            painter.drawRect(QRectF(x - 3, y - 3, 6, 6))
+                        else:
+                            painter.drawEllipse(QPointF(x, y), 3, 3)
+                        painter.drawText(QPointF(x + 4 + shadow, y - 4 + shadow), name)
     finally:
         painter.end()
     return review
@@ -670,6 +824,8 @@ def write_vector_layer(path, name, geometry_type, rows, crs, first):
               QgsField("ta_export", QMetaType.Type.Int),
               QgsField("details_json", QMetaType.Type.QString)]
     provider = layer.dataProvider()
+    if not provider.addAttributes(fields):
+        raise RuntimeError(f"COULD NOT ADD FIELDS TO {name}")
     layer.updateFields()
     features = []
     for tree_id, geometry, details in rows:
@@ -686,6 +842,8 @@ def write_vector_layer(path, name, geometry_type, rows, crs, first):
         if first else QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer)
     result = QgsVectorFileWriter.writeAsVectorFormatV3(
         layer, str(path), QgsProject.instance().transformContext(), settings)
+    if result[0] != QgsVectorFileWriter.WriterError.NoError:
+        raise OSError(f"COULD NOT WRITE {name} TO GEOPACKAGE: {result[1]}")
 
 
 def write_vectors(path, trees, used, samples, crs, transform):
@@ -695,15 +853,16 @@ def write_vectors(path, trees, used, samples, crs, transform):
         details = {"source_layer": tree.source_layer, "source_fid": tree.source_fid,
                    "source_crs_wkt": tree.input_crs, "attributes": tree.attributes,
                    "keypoints_world_p0_p1_p2_p3": tree.points}
-        kites.append((tree.tree_id, tree.geometry, details))
-        lines.append((
-            tree.tree_id, 
-            QgsGeometry.fromPolylineXY([QgsPointXY(*p) for p in tree.points[:2]]),
-            details))
+        details["source_visibility"] = tree.visibility
+        if tree.kite is not None:
+            kites.append((tree.tree_id, tree.kite, details))
+        base, tip = tree.points[:2]
+        if base is not None and tip is not None and base != tip:
+            lines.append((tree.tree_id, QgsGeometry.fromPolylineXY([QgsPointXY(*base), QgsPointXY(*tip)]), details))
         box = pixel_bbox([world_to_pixel(p, transform) for p in tree.ring])
         boxes.append((
             tree.tree_id,
-            polygon([pixel_to_world(p, transform) for p in bbox_ring(box)]), details)
+            tree.geometry if tree.explicit_box else polygon([pixel_to_world(p, transform) for p in bbox_ring(box)]), details)
             )
     crops = [(s["target_tree_id"], polygon(s["corners"]), s) for s in samples]
     for i, (name, kind, rows) in enumerate((
@@ -712,13 +871,17 @@ def write_vectors(path, trees, used, samples, crs, transform):
         write_vector_layer(path, name, kind, rows, crs, i == 0)
 
 
-def write_split_groups(path, samples):
-    groups = split_groups(samples)
+def write_split_groups(path, samples, split_export=False):
+    if not split_export:
+        for sample, group in zip(samples, split_groups(samples)):
+            sample["split_group"] = f"{path.parent.name}_{group}"
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["file_name", "target_tree_id", "split_group"])
-        for sample, group in zip(samples, groups):
-            group = f"{path.parent.name}_{group}"
-            sample["split_group"] = group
-            writer.writerow([Path(sample["png"]).name, sample["target_tree_id"], group])
+        fields = ["target_tree_id", "split_group"]
+        if split_export:
+            fields.append("split")
+        writer.writerow(["file_name", *fields])
+        for sample in samples:
+            for png in (sample["png"], *sample.get("band_pngs", {}).values()):
+                writer.writerow([Path(png).name, *(sample[key] for key in fields)])
 

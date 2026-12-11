@@ -32,12 +32,12 @@ class Point:
 class KiteMetrics:
     """ physical measurements derived from one kite annotation"""
 
-    tree_height_m: float 
-    crown_width_m: float 
-    fall_azimuth_deg: float 
-    wind_from: float 
-    kite_area_sqm: float 
-    fall_direction: str 
+    tree_height_m: float | None
+    crown_width_m: float | None
+    fall_azimuth_deg: float | None
+    wind_from: float | None
+    kite_area_sqm: float | None
+    fall_direction: str | None
 
 @dataclass(frozen=True, slots=True)
 class Kite: 
@@ -194,58 +194,34 @@ def _signed_area(ring: tuple[Point, ...]) -> float:
     return aa / 2.0
 
 
-def measure(
-        base: QgsPointXY, 
-        tip: QgsPointXY, 
-        left: QgsPointXY, 
-        right: QgsPointXY, 
-        crs: QgsCoordinateReferenceSystem, 
-        ) -> KiteMetrics: 
-    """ public front to validate, measure 4 points in qgis layer crs """
-
-    kite = Kite(*(_domain_point(point) for point in (base, tip, left, right)))
-    
-    kite.validate(min_axis_length=0.0) 
-
+def measure(base, tip, left, right, crs, *, explicit_box=False) -> KiteMetrics:
+    """measure only axes and kite area supported by the placed landmarks."""
     calculator = _distance_calculator(crs)
-    
-    tree_height_m = _in_metres(calculator.measureLine(base, tip), calculator)
-    crown_width_m = _in_metres(calculator.measureLine(left, right), calculator)
-  
-    if tree_height_m < MIN_AXIS_LENGTH_M:
-        raise ValueError(
-                f"minimum tree height is {MIN_AXIS_LENGTH_M:.2f} m"
-                )
-    if crown_width_m < MIN_AXIS_LENGTH_M: 
-        raise ValueError(
-                f"minimum crown width is {MIN_AXIS_LENGTH_M} m"
-                )
-    polygon = QgsGeometry.fromPolygonXY([[base, left, tip, right, base]])
-    if polygon.isEmpty():
-        raise ValueError("the four points to do not form a polygon")
+    height = width = azimuth = wind = direction = area = None
 
-    kite_area_sqm = _area_sqm(calculator.measureArea(polygon), calculator) 
-    if kite_area_sqm < MIN_KITE_AREA_SQM:
-        raise ValueError(
-                f"kite area is {kite_area_sqm:.4f}, which is too small to store reliably"
-                )
+    def length(a, b):
+        if a is None or b is None or a == b:
+            return None
+        return _in_metres(calculator.measureLine(a, b), calculator)
 
-    azimuth = (
-            degrees(calculator.bearing(base, tip))
-            % 360 
-            )
-
-    
-    return KiteMetrics(
-            tree_height_m=tree_height_m, 
-            crown_width_m=crown_width_m, 
-            fall_azimuth_deg=azimuth, 
-            wind_from=(azimuth + 180.0) % 360.0, 
-            kite_area_sqm = kite_area_sqm, 
-            fall_direction=compass_direction(azimuth)
-            )
-
-    #tree_height_m = _length_m(calculator.measureLine(base, tip))
+    height, width = length(base, tip), length(left, right)
+    if height is not None:
+        azimuth = degrees(calculator.bearing(base, tip)) % 360
+        wind = (azimuth + 180) % 360
+        direction = compass_direction(azimuth)
+    if all(p is not None for p in (base, tip, left, right)):
+        try:
+            Kite(*(_domain_point(p) for p in (base, tip, left, right))).validate()
+        except ValueError:
+            if not explicit_box:
+                raise
+        else:
+            polygon = QgsGeometry.fromPolygonXY([[base, left, tip, right, base]])
+            area = _area_sqm(calculator.measureArea(polygon), calculator)
+            if not explicit_box and (height < MIN_AXIS_LENGTH_M or width < MIN_AXIS_LENGTH_M
+                                     or area < MIN_KITE_AREA_SQM):
+                raise ValueError("THE KITE IS TOO SMALL TO MEASURE RELIABLY")
+    return KiteMetrics(height, width, azimuth, wind, area, direction)
 
 
 def _distance_calculator(crs: QgsCoordinateReferenceSystem) -> QgsDistanceArea: 

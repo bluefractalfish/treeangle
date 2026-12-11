@@ -1,39 +1,29 @@
-from dataclasses import dataclass, asdict 
+from dataclasses import asdict
 from datetime import datetime, timezone
+from os.path import relpath
 from pathlib import Path
-import csv 
-import json
-import math
-import re
-import shutil
-import math
 import random
+from tempfile import TemporaryDirectory
 
-import numpy as np 
-from osgeo import gdal 
-
-from qgis.PyQt.QtCore import Qt, QObject, QPointF, QMetaType, QTimer, pyqtSignal
-from qgis.PyQt.QtGui import QColor, QImage, QPainter, QPen 
-from qgis.PyQt.QtWidgets import (
-        QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-            QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-                QListWidgetItem, QMessageBox, QPushButton, QSpinBox, QTabWidget,
-                    QVBoxLayout, QWidget, QProgressDialog
-                    )
-from qgis.core import(
-        Qgis, QgsProject, QgsRasterLayer, QgsSettings, QgsVectorLayer, 
-            QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsFeature,
-    QgsField, QgsGeometry, QgsPointXY, QgsSpatialIndex, QgsVectorFileWriter, )
-
-
-from .geometry import Kite, Point
+from osgeo import gdal
+from qgis.PyQt.QtCore import Qt, QObject, QTimer, pyqtSignal
+from qgis.PyQt.QtGui import QTransform
+from qgis.PyQt.QtWidgets import QProgressDialog
+from qgis.core import QgsProject
 
 from .collector import (
         open_raster, collect_trees, display_ranges, write_json, make_sample, write_tiff, 
         make_png, coco_annotation, write_png, write_split_groups, write_vectors, 
-        draw_review, new_coco, collect_null_areas, make_null_sample, sample_tags
+        draw_review, new_coco, collect_null_areas, make_null_sample, sample_tags,
+        rotated_sample, write_rotated_tiff, write_band_stack
         )
+from .shards import ShardWriter
+from .damage_classes import DAMAGE_FIELDS
+from .splits import SPLIT_NAMES, assign_geographic_splits
 
+
+def split_folder(split):
+    return "validate" if split == "validation" else (split or "")
 
 
 class ExportJob(QObject):
@@ -47,7 +37,15 @@ class ExportJob(QObject):
         self.position = 0
         self.used_windows = set()
         self.rng = random.Random(options.sample_seed)
-        self.coco, self.samples, self.errors, self.used = new_coco(), [], [], set()
+        self.split_export = options.split_percentages is not None
+        self.planning = self.split_export
+        self.planned = []
+        self.cocos = {split: new_coco() for split in (SPLIT_NAMES if self.split_export else (None,))}
+        self.shard_writers = {}
+        self.file_streams = ("png", "tif", "review") if options.write_review else ("png", "tif")
+        self.samples, self.errors, self.used = [], [], set()
+        self.image_count = 0
+        self.annotation_count = 0
         self.progress = QProgressDialog("PREPARING KITES", "CANCEL", 0, 0, iface.mainWindow())
         self.progress.setWindowModality(Qt.WindowModality.NonModal)
         self.progress.setAutoClose(False)
@@ -71,10 +69,10 @@ class ExportJob(QObject):
             if not self.options.include_tree_crops:
                 self.targets=[]
             # all centered crops processed before offsets 
-            self.requests = [(number, "centered") for number in self.targets]
+            self.requests = [(number, "centered", None) for number in self.targets]
             for number in self.targets:
                 for _ in range(self.options.offsets_per_tree):
-                    self.requests.append((number, "offset"))
+                    self.requests.append((number, "offset", None))
             self.areas=[]
             if self.options.area_sample_count>0:
                 self.areas=collect_null_areas(project, 
@@ -87,7 +85,7 @@ class ExportJob(QObject):
                     raise ValueError("nothing requested")
 
                 self.requests.extend(
-                        (None, "null")
+                        (None, "null", None)
                         for _ in range(self.options.area_sample_count)
                         )
 
@@ -97,26 +95,43 @@ class ExportJob(QObject):
             self.ranges = display_ranges(self.source, self.options)
 
             # run name declaration 
-            stamp = datetime.now(timezone.utc).strftime("run_%y%m%d_%H%M")
-            self.output_dir = Path(self.options.output_parent).expanduser() / stamp
-            self.output_dir.mkdir(parents=True, exist_ok=False)
-            for name in ("png", "tif", "_pending"):
-                (self.output_dir / name).mkdir()
-            if self.options.write_review:
-                (self.output_dir / "review").mkdir()
+            stamp = datetime.now(timezone.utc).strftime("run_%y%m%d_%H%M%S_%f")
+            directory = Path(self.options.output_parent).expanduser() / stamp
+            directory.mkdir(parents=True, exist_ok=False)
+            self.output_dir = directory
             (self.output_dir / "INCOMPLETE.txt").write_text(
                     "wait for the export to finish before uploading\n"
                     )
-            self.run = {"options": asdict(self.options),
+            (directory / "_pending").mkdir()
+            for split in self.cocos:
+                folder = split_folder(split)
+                for stream in self.file_streams:
+                    (directory / stream / folder).mkdir(parents=True)
+                if self.options.webdataset:
+                    shard_dir = directory / "shard" / folder
+                    shard_dir.mkdir(parents=True)
+                    self.shard_writers[split] = ShardWriter(shard_dir, self.options.shard_size_mib * 1024**2)
+            self.run = {"export_id": stamp, "options": asdict(self.options),
                         "raster_source": raster.source(),
                         "raster_crs_wkt": self.crs.toWkt(),
                         "source_geotransform": self.transform,
-                        "rgb_ranges": self.ranges,
+                        "png_bands": self.options.png_bands,
+                        "band_ranges": self.ranges,
                         "keypoint_roles": ["base", "tip", "left", "right"],
                         "pixel_convention": "continuous pixel edges, origin at top left",
-                        "assumption": "only in frame clicked points are marked visible (2);"
-                        "outside points missing (0)"
+                        "assumption": "in-frame landmarks keep their visible (2) or obscured (1) status. "
+                        "unplaced and out-of-frame landmarks are missing (0)."
                         }
+            if self.options.single_band is None:
+                self.run["rgb_ranges"] = self.ranges
+            if self.options.separate_bands:
+                self.run["source_bands"] = {
+                    f"tb{n:02d}": {"number": n, "description": self.source.GetRasterBand(n).GetDescription(),
+                                   "data_type": gdal.GetDataTypeName(self.source.GetRasterBand(n).DataType),
+                                   "png_range": display_ranges(self.source, self.options, bands=(n,))[0]}
+                    for n in range(1, self.source.RasterCount + 1)}
+            if self.split_export:
+                self.run["split_percentages"] = dict(zip(SPLIT_NAMES, self.options.split_percentages))
             write_json(self.output_dir / "run.json", self.run)
             self.progress.setRange(0, len(self.requests))
             self.timer.start(0)
@@ -125,10 +140,10 @@ class ExportJob(QObject):
             self.finish()
 
 
-    def export_one(self, number, kind="centered"):
+    def sample_request(self, number, kind):
         target = self.areas if kind == "null" else self.trees[number]
         sampler = make_null_sample if kind == "null" else make_sample
-        sample = sampler(
+        return sampler(
                 target,
                 self.trees,
                 self.index,
@@ -140,97 +155,246 @@ class ExportJob(QObject):
                 **({} if kind == "null" else {"kind": kind})
                 )
 
-        if sample is None:
-            return 
-        sample_key = sample["sample_id"]
+    def stage_rasters(self, directory, variants):
+        original = variants[0]
+        separate = self.options.separate_bands
+        numbers = range(1, self.source.RasterCount + 1) if separate else (self.options.single_band,)
+        for number in numbers:
+            suffix = f".tb{number:02d}.tif" if separate else ".tif"
+            path = directory / (original["sample_id"] + suffix)
+            crop = write_tiff(self.source, path, original, number)
+            try:
+                for variant in variants[1:]:
+                    write_rotated_tiff(crop, directory / (variant["sample_id"] + suffix), variant)
+            finally:
+                crop = None
+        if separate:
+            for variant in variants:
+                write_band_stack(directory, variant["sample_id"], self.source)
+        return directory / (original["sample_id"] + (".vrt" if separate else ".tif"))
 
-        pending = self.output_dir / "_pending"
-        files = [(pending / f"{sample_key}.tif", self.output_dir / "tif" / f"{sample_key}.tif"),
-                 (pending / f"{sample_key}.png", self.output_dir / "png" / f"{sample_key}.png")]
-        crop = None
-        try:
-            crop = write_tiff(self.source, files[0][0], sample)
-            image, coverage = make_png(crop, self.options, self.ranges)
-            crop = None  # close the GeoTIFF before moving it
-            image_id = len(self.coco["images"]) + 1
-            annotations, links = [], []
-            for number, label in sample["nearby"]:
-                annotation_id = len(self.coco["annotations"]) + len(annotations) + 1
-                ann, order = coco_annotation(
-                        label,
-                        image_id,
-                        annotation_id,
-                        sample["window"][2:],
-                        (image.width(), image.height()), 
-                        self.options.canonicalize_sides
-                        )
-                annotations.append(ann)
-                links.append(
-                        {
-                        "annotation_id": annotation_id,
-                        "tree_id": self.trees[number].tree_id,
-                        "attributes": self.trees[number].attributes, 
-                        "is_target": label["is_target"], "truncated": label["truncated"],
-                        "coco_order_as_original_p_indices": order, "native_label": label
-                        }
-                    )
-            write_png(image, files[1][0])
-            if files[1][0].stat().st_size > 20_000_000:
-                raise ValueError("PNG exceeds 20 MB set a smaller maximum PNG edge")
+    def write_tile_labels(self, staging, sample, native_name, preview, preview_annotations):
+        size = sample["tif_size"]
+        annotations = []
+        for link in sample["annotations"]:
+            ann, _ = coco_annotation(link["native_label"], sample["image_id"], link["annotation_id"],
+                                     size, size, self.options.canonicalize_sides)
+            ann.update({k: link[k] for k in ("tree_id", "is_target", "truncated", "attributes",
+                                              "native_label", "coco_order_as_original_p_indices")})
+            annotations.append(ann)
+        data = {k: sample[k] for k in ("sample_id", "sample_kind", "target_tree_id", "split", "split_group",
+                                        "region_id", "region_attributes", "window", "rotation_clockwise",
+                                        "geotransform", "corners") if k in sample}
+        data.update(images=[dict(preview, file_name=native_name, width=size[0], height=size[1])],
+                    annotations=annotations, categories=self.cocos[sample.get("split")]["categories"],
+                    crs_wkt=self.run["raster_crs_wkt"])
+        if "bands" in sample:
+            data["bands"] = {tag: Path(file).name for tag, file in sample["bands"].items()}
+        label = Path(sample["labels"])
+        data["preview"] = {"image": dict(preview), "annotations": preview_annotations}
+        if self.options.webdataset:
+            if "band_pngs" in sample:
+                data["band_pngs"] = {tag: Path(file).name for tag, file in sample["band_pngs"].items()}
+            write_json(staging / label.name, data)
+        data["preview"]["image"]["file_name"] = Path(relpath(sample["png"], label.parent)).as_posix()
+        if "band_pngs" in sample:
+            data["band_pngs"] = {tag: Path(relpath(file, label.parent)).as_posix()
+                                 for tag, file in sample["band_pngs"].items()}
+        write_json(staging / "tif" / label.name, data)
+
+    def stage_png(self, staging, sample, image, coverage, image_id, first_annotation_id):
+        annotations, links = [], []
+        size = [image.width(), image.height()]
+        for number, label in sample.pop("nearby"):
+            annotation_id = first_annotation_id + len(annotations)
+            ann, order = coco_annotation(label, image_id, annotation_id, sample["tif_size"],
+                                         size, self.options.canonicalize_sides)
+            ann["tree_id"] = label["tree_id"]
+            attrs = self.trees[number].attributes
+            ann["attributes"] = {name: attrs[name] for name in DAMAGE_FIELDS if attrs.get(name) is not None}
+            annotations.append(ann)
+            links.append({"annotation_id": annotation_id, "tree_id": self.trees[number].tree_id,
+                          "attributes": self.trees[number].attributes, "is_target": label["is_target"],
+                          "truncated": label["truncated"], "coco_order_as_original_p_indices": order,
+                          "native_label": label})
+
+        key = sample["sample_id"]
+        name = key + ".png"
+        png = staging / "png" / name
+        write_png(image, png)
+        if not self.options.separate_bands and png.stat().st_size > 20_000_000:
+            raise ValueError("PNG EXCEEDS 20 MB. CHOOSE A SMALLER MAXIMUM PNG EDGE")
+
+        folder = split_folder(sample.get("split"))
+        png_dir, native_dir, review_dir = (Path(stream) / folder for stream in ("png", "tif", "review"))
+        sample.update(image_id=image_id, png=(png_dir / name).as_posix(),
+                      png_size=size, valid_pixel_fraction=coverage, annotations=links)
+        if self.options.single_band is None:
+            sample["valid_rgb_fraction"] = coverage
+        record = {"id": image_id, "file_name": name, "width": size[0], "height": size[1]}
+        if self.options.separate_bands:
+            native_name = key + ".vrt"
+            sample["stack"] = (native_dir / native_name).as_posix()
+            sample["bands"] = {tag: (native_dir / f"{key}.{tag}.tif").as_posix() for tag in self.run["source_bands"]}
+            sample["band_pngs"] = {tag: (png_dir / f"{key}.{tag}.png").as_posix() for tag in sample["bands"]}
             if self.options.write_review:
-                files.append(
-                        (pending / f"{sample_key}.review.png",
-                         self.output_dir / "review" / f"{sample_key}.png")
-                        ) 
-                write_png(draw_review(image, annotations), files[-1][0])
-            for temporary, destination in files:
-                temporary.replace(destination)
+                sample["reviews"] = {tag: (review_dir / f"{key}.{tag}.png").as_posix() for tag in sample["bands"]}
+        else:
+            native_name = key + ".tif"
+            sample["tif"] = (native_dir / native_name).as_posix()
+            if self.options.write_review:
+                write_png(draw_review(image, annotations), staging / "review" / name)
+                sample["review"] = (review_dir / name).as_posix()
+        sample["labels"] = (native_dir / (key + ".json")).as_posix()
+        self.write_tile_labels(staging, sample, native_name, record, annotations)
+        return sample, record, annotations
+
+    def stage_band_pngs(self, staging, crop, records):
+        for tag, band in self.run["source_bands"].items():
+            image, _ = make_png(crop, self.options, [band["png_range"]], bands=(band["number"],))
+            for sample, _, annotations in records:
+                degrees = sample["rotation_clockwise"]
+                view = image.transformed(QTransform().rotate(degrees)) if degrees else image
+                name = Path(sample["band_pngs"][tag]).name
+                write_png(view, staging / "png" / name)
+                if self.options.write_review:
+                    write_png(draw_review(view, annotations), staging / "review" / name)
+
+    def write_shard(self, staging, split, records, files):
+        members = {sample["sample_id"]: [] for sample, _, _ in records}
+        for stream, path in files:
+            name = path.name
+            key, _, component = name.partition(".")
+            if stream == "review":
+                name = path.stem + ".review.png"
+            elif component == "json":
+                # references inside the tar use flat member names
+                path = staging / name
+            members[key].append((name, path))
+        entries = (item for group in members.values() for item in group)
+        shard = self.shard_writers[split].write_family(entries, staging).relative_to(self.output_dir)
+        for sample, _, _ in records:
+            sample["shard"] = shard.as_posix()
+            sample["shard_members"] = [name for name, _ in members[sample["sample_id"]]]
+
+    def publish_family(self, staging, split, records):
+        folder = split_folder(split)
+        files = []
+        try:
+            for stream in self.file_streams:
+                directory = self.output_dir / stream / folder
+                for path in sorted((staging / stream).iterdir()):
+                    destination = directory / path.name
+                    path.replace(destination)
+                    files.append((stream, destination))
+            if self.options.webdataset:
+                self.write_shard(staging, split, records, files)
         except Exception:
-            crop = None
-            for temporary, destination in files:
-                for path in (temporary, destination):
-                    path.unlink(missing_ok=True)
+            for _, path in files:
+                path.unlink(missing_ok=True)
             raise
-        self.used.update(n for n, _ in sample.pop("nearby"))
-        sample.update(image_id=image_id,
-                      png=f"png/{sample_key}.png",
-                      tif=f"tif/{sample_key}.tif",
-                      png_size=[
-                          image.width(),
-                          image.height()
-                          ],
-                      valid_rgb_fraction=coverage,
-                      annotations=links
-                      )
-        self.samples.append(sample)
-        self.coco["images"].append({"id": image_id, "file_name": f"{sample_key}.png",
-                                    "width": image.width(), "height": image.height()})
-        self.coco["annotations"].extend(annotations)
-        self.used_windows.add(tuple(sample["window"]))
+
+    def add_coco_images(self, coco, sample, preview, annotations):
+        views = [(None, sample["png"]), *sample.get("band_pngs", {}).items()]
+        for index, (tag, file) in enumerate(views):
+            image_id = preview["id"] + index
+            meta = {"sample_id": sample["sample_id"]}
+            if tag:
+                meta["band"] = tag
+            coco["images"].append(dict(preview, id=image_id, file_name=Path(file).name, treeangle=meta))
+            coco["annotations"].extend(dict(ann, image_id=image_id, id=ann["id"] + index * len(annotations))
+                                       for ann in annotations)
+
+    def write_sample(self, sample):
+        split = sample.get("split")
+        records = []
+        image_id = self.image_count + 1
+        annotation_id = self.annotation_count + 1
+        with TemporaryDirectory(dir=self.output_dir / "_pending") as temporary:
+            staging = Path(temporary)
+            for stream in self.file_streams:
+                (staging / stream).mkdir()
+            angles = (0, 90, 180, 270) if self.options.export_rotations else (0,)
+            variants = [rotated_sample(sample, degrees) for degrees in angles]
+            original = self.stage_rasters(staging / "tif", variants)
+            crop = gdal.OpenEx(str(original), gdal.OF_RASTER | gdal.OF_READONLY)
+            if crop is None:
+                raise OSError(f"COULD NOT OPEN EXPORTED TILE {original.name}")
+            try:
+                image, coverage = make_png(crop, self.options, self.ranges)
+                for degrees, variant in zip(angles, variants):
+                    view = image.transformed(QTransform().rotate(degrees)) if degrees else image
+                    record = self.stage_png(staging, variant, view, coverage, image_id, annotation_id)
+                    records.append(record)
+                    views = 1 + len(variant.get("band_pngs", {}))
+                    image_id += views
+                    annotation_id += views * len(record[2])
+                if self.options.separate_bands:
+                    self.stage_band_pngs(staging, crop, records)
+            finally:
+                crop = None
+
+            self.publish_family(staging, split, records)
+
+        coco = self.cocos[split]
+        for variant, record, annotations in records:
+            self.samples.append(variant)
+            self.add_coco_images(coco, variant, record, annotations)
+        self.image_count = image_id - 1
+        self.annotation_count = annotation_id - 1
+        self.used.update(number for number, _ in sample["nearby"])
+
+    def export_one(self, number, kind="centered", sample=None):
+        if sample is None:
+            sample = self.sample_request(number, kind)
+        if sample is not None:
+            if self.planning:
+                self.planned.append((number, kind, sample))
+            else:
+                self.write_sample(sample)
+            self.used_windows.add(tuple(sample["window"]))
 
     def step(self):
         if self.done:
             return
-        if self.cancelled or self.position == len(self.requests):
+        if self.cancelled:
             self.finish()
             return
-        number, kind = self.requests[self.position]
+        if self.position == len(self.requests) and self.planning:
+            try:
+                assign_geographic_splits([sample for _, _, sample in self.planned],
+                                         self.options.split_percentages, self.output_dir.name)
+            except Exception as error:
+                self.errors.append({"stage": "geographic splits", "error": str(error)})
+                self.finish()
+                return
+            self.requests, self.planned = self.planned, []
+            self.planning = False
+            self.position = 0
+            self.progress.setRange(0, len(self.requests))
+        if self.position == len(self.requests):
+            self.finish()
+            return
+        number, kind, sample = self.requests[self.position]
         target_id = "null" if kind == "null" else self.trees[number].tree_id
+        phase = "PLANNING SPLITS" if self.planning else "WRITING CROPS"
         self.progress.setLabelText(
-                f"{self.position + 1}/{len(self.requests)}: {target_id}"
+                f"{phase}  {self.position + 1}/{len(self.requests)}  {target_id}"
                 )
         try:
-            self.export_one(number, kind)
+            self.export_one(number, kind, sample)
         except OSError as error:
             self.errors.append({"tree_id": target_id, "error": str(error)})
-            self.cancelled = True  # Stop repeated writes after a filesystem failure.
+            self.cancelled = True  # stop repeated writes after a filesystem failure
         except Exception as error:
             self.errors.append({"tree_id": target_id, "error": str(error)})
-            if kind == "null":
+            if kind == "null" and sample is None:
                 self.requests = self.requests[:self.position + 1]
+        if sample is not None:
+            self.requests[self.position] = None
         self.position += 1
         self.progress.setValue(self.position)
-        if self.position % 50 == 0:
+        if not self.planning and self.position % 50 == 0:
             try:
                 self.save_labels()
             except OSError as error:
@@ -239,10 +403,33 @@ class ExportJob(QObject):
         self.timer.start(0)
 
     def save_labels(self):
-        write_json(self.output_dir / "png" / "_annotations.coco.json", self.coco)
-        write_json(self.output_dir / "manifest.json", {
-            "cancelled": self.cancelled, "exported": len(self.samples),
-            "errors": self.errors, "samples": self.samples})
+        samples = {sample["sample_id"]: sample for sample in self.samples}
+        for split, coco in self.cocos.items():
+            for image in coco["images"]:
+                meta = image["treeangle"]
+                sample = samples[meta["sample_id"]]
+                if "split_group" in sample and "split_group" not in meta:
+                    meta.update(split_group=sample["split_group"],
+                                tags=sample_tags(sample, self.options.tag_fields, self.output_dir.name))
+                    if split:
+                        meta["split"] = split
+                    if self.options.export_rotations:
+                        meta["rotation_clockwise"] = sample["rotation_clockwise"]
+            directory = self.output_dir / "png" / split_folder(split)
+            write_json(directory / "_annotations.coco.json", coco)
+        manifest = {
+            "cancelled": self.cancelled, "exported": len(self.samples), "png_images": self.image_count,
+            "errors": self.errors, "samples": self.samples}
+        if self.split_export:
+            manifest["split_counts"] = self.split_counts()
+        write_json(self.output_dir / "manifest.json", manifest)
+
+    def split_counts(self):
+        counts = dict.fromkeys((s for s in self.cocos if s), 0)
+        for sample in self.samples:
+            if "split" in sample:
+                counts[sample["split"]] += 1
+        return counts
 
     def cancel(self):
         if not self.done:
@@ -258,18 +445,17 @@ class ExportJob(QObject):
         finalized = False
         try:
             if self.output_dir is not None:
-                write_split_groups(self.output_dir / "split_groups.csv", self.samples)
-                for image, sample in zip(self.coco["images"], self.samples):
-                    image["treeangle"] = {"split_group": sample["split_group"], 
-                                          "tags": sample_tags(sample, self.options.tag_fields, self.output_dir.name)}
+                write_split_groups(self.output_dir / "split_groups.csv", self.samples, self.split_export)
                 if self.samples:
                     write_vectors(self.output_dir / "kites.gpkg", self.trees, self.used,
                                   self.samples, self.crs, self.transform)
                 self.save_labels()
-                # GDAL may leave harmless auxiliary files here; never delete unrelated data.
-                if not any((self.output_dir / "_pending").iterdir()):
-                    (self.output_dir / "_pending").rmdir()
-                (self.output_dir / "INCOMPLETE.txt").unlink(missing_ok=True)
+                (self.output_dir / "_pending").rmdir()
+                marker = self.output_dir / "INCOMPLETE.txt"
+                if self.cancelled or self.errors:
+                    marker.write_text("EXPORT INCOMPLETE. SEE manifest.json FOR SAVED IMAGES AND ERRORS.\n")
+                else:
+                    marker.unlink(missing_ok=True)
                 finalized = True
         except Exception as error:
             self.errors.append({"stage": "finish", "error": str(error)})
@@ -284,9 +470,9 @@ class ExportJob(QObject):
             self.progress.deleteLater()
             if getattr(self.iface, "_treeangle_patch_export", None) is self:
                 self.iface._treeangle_patch_export = None
-            result = {"output_dir": str(self.output_dir or ""), "exported": len(self.samples),
+            result = {"output_dir": str(self.output_dir or ""), "exported": len(self.samples), "png_images": self.image_count,
                       "failed": len(self.errors), "cancelled": self.cancelled,
-                      "finalized": finalized, "errors": self.errors}
+                      "finalized": finalized, "errors": self.errors, "split_counts": self.split_counts()}
             for error in self.errors:
                 print(f"TreeAngle export: {error}")
             self.finished.emit(result)

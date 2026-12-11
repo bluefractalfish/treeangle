@@ -8,7 +8,7 @@
 
 
 """
-from dataclasses import dataclass, asdict 
+from dataclasses import dataclass, asdict, replace
 from pathlib import Path
 import json
 import math
@@ -28,13 +28,14 @@ from qgis.core import(
     QgsField, QgsGeometry, QgsPointXY, QgsSpatialIndex, QgsVectorFileWriter, )
 
 
-from .geometry import Kite, Point
 
 from .collector import (
         open_raster, collect_trees, display_ranges, write_json, make_sample, write_tiff, 
         make_png, coco_annotation, write_png, write_split_groups, write_vectors, draw_review
         )
 from .export import ExportOptions
+from .crop_browser import CropBrowser
+from .splits import DEFAULT_SPLIT_PERCENTAGES, SPLIT_NAMES
 
 
 from enum import Enum  
@@ -42,7 +43,7 @@ from math import hypot
 from typing import Callable  
 
 from qgis.PyQt.QtCore import Qt, pyqtSignal, QSettings, QPoint, QTimer 
-from qgis.PyQt.QtGui import QColor, QCursor, QKeyEvent
+from qgis.PyQt.QtGui import QColor, QCursor
 from qgis.gui import (
         QgsMapMouseEvent,
         QgsMapCanvas, 
@@ -83,7 +84,8 @@ from qgis.core import (
     )
 
 
-from .layers import upsert_fall_vector, points_from, update_kite_geometry
+from .landmarks import ROLES, TreePose, rectangle
+from .layers import points_from, save_pose
 from .damage_classes import (
 
         AttributeForm,
@@ -101,7 +103,6 @@ from .damage_classes import (
 
         ) 
 from .collector import is_export_source
-from .geometry import measure 
 
 __all__ = [
         "FormDialog", 
@@ -123,7 +124,6 @@ PREVIEW_HALO = QColor(0, 0, 0, 210)
 
 KITE_WIDTH = 1
 AXIS_WIDTH = 1
-VERTEX_SIZE = 2
 
 
 EDIT_STROKE = QColor(25, 118, 210, 24)
@@ -677,14 +677,40 @@ class TreeDock(QDockWidget):
 
 
 
+def landmark_markers(canvas):
+    bands = []
+    for icon, color in ((QgsRubberBand.IconType.ICON_CIRCLE, KITE_VERTEX),
+                        (QgsRubberBand.IconType.ICON_BOX, KITE_MINOR)):
+        band = QgsRubberBand(canvas, Qgis.GeometryType.Point)
+        band.setIcon(icon)
+        band.setIconSize(8)
+        band.setColor(color)
+        band.setSecondaryStrokeColor(PREVIEW_HALO)
+        band.setWidth(2)
+        band.setZValue(1003)
+        bands.append(band)
+    return bands
+
+
+def show_landmarks(bands, points, flags, crs_or_layer):
+    for band, flag in zip(bands, (2, 1)):
+        band.reset(Qgis.GeometryType.Point)
+        placed = [p for p, v in zip(points, flags) if v == flag]
+        if placed:
+            band.setToGeometry(QgsGeometry.fromMultiPointXY(placed), crs_or_layer)
+
+
 class CaptureTool(QgsMapTool): 
-    capture_complete = pyqtSignal(object) 
+    capture_complete = pyqtSignal(object)
+    hint = pyqtSignal(str)
     
     def __init__(self, canvas) -> None: 
         super().__init__(canvas)
 
         self._canvas = canvas 
-        self._points: list[QgsPointXY] = []
+        self._points = []
+        self._visibility = []
+        self._box_corner = None
 
         self._kite = QgsRubberBand(
                 canvas, 
@@ -698,10 +724,7 @@ class CaptureTool(QgsMapTool):
                 canvas, 
                 Qgis.GeometryType.Line
                 )
-        self._vertices = QgsRubberBand(
-                canvas, 
-                Qgis.GeometryType.Point
-                )
+        self._markers = landmark_markers(canvas)
 
         # styling section 
         self._kite.setStrokeColor(KITE_STROKE)
@@ -717,15 +740,10 @@ class CaptureTool(QgsMapTool):
         self._major_axis.setWidth(AXIS_WIDTH)
         self._major_axis.setSecondaryStrokeColor(PREVIEW_HALO)
 
-        self._vertices.setColor(KITE_VERTEX)
-        self._vertices.setWidth(1)
-        self._vertices.setIconSize(VERTEX_SIZE)
-
         # Keep the preview above raster imagery.
         self._kite.setZValue(1000)
         self._minor_axis.setZValue(1001)
         self._major_axis.setZValue(1002)
-        self._vertices.setZValue(1003)
 
         self.setCursor(
                 QCursor(Qt.CursorShape.CrossCursor)
@@ -733,72 +751,88 @@ class CaptureTool(QgsMapTool):
 
 
     @property
-    def points(self) -> tuple[QgsPointXY, ...]:
+    def points(self) -> tuple[QgsPointXY | None, ...]:
         return tuple(self._points)
 
-    def canvasPressEvent(self, e: QgsMapMouseEvent | None) -> None:
-        """ add, undo, or complete point capture"""
-        
-        if e is None: 
-            return 
+    def instruction(self):
+        if len(self._points) == 4:
+            return "Click the opposite box corner" if self._box_corner is not None else "Click the first detection box corner"
+        return f"{ROLES[len(self._points)].upper()}  •  click visible, Shift+click obscured, S skip, Enter finish"
 
+    def _advance(self, point, visibility):
+        self._points.append(point)
+        self._visibility.append(visibility)
+        if len(self._points) == 4 and 0 not in self._visibility:
+            self._complete(None)
+        else:
+            self._render()
+            self.hint.emit(self.instruction())
+
+    def _complete(self, box):
+        pose = TreePose(tuple(self._points), tuple(self._visibility), box)
+        self.reset()
+        self.capture_complete.emit(list(pose.points) if pose.visibility == (2, 2, 2, 2) else pose)
+        self.hint.emit(self.instruction())
+
+    def canvasPressEvent(self, e):
+        if e is None:
+            return
         if e.button() == Qt.MouseButton.RightButton:
             self.undo_point()
-            return 
+        elif e.button() == Qt.MouseButton.LeftButton:
+            p = e.mapPoint()
+            if len(self._points) < 4:
+                self._advance(p, 1 if e.modifiers() & Qt.KeyboardModifier.ShiftModifier else 2)
+            elif self._box_corner is None:
+                self._box_corner = p
+                self.hint.emit(self.instruction())
+            else:
+                try:
+                    box = rectangle(self._box_corner, p)
+                except ValueError as error:
+                    self.hint.emit(str(error))
+                    return
+                self._complete(box)
 
-        if e.button() != Qt.MouseButton.LeftButton: 
-            return 
+    def canvasMoveEvent(self, e):
+        if e is not None and self._points:
+            self._render(e.mapPoint())
 
-        point = e.mapPoint()
-        self._points.append(point)
-
-        if len(self._points) == 4: 
-            completed = list(self._points)
+    def keyPressEvent(self, e):
+        if e is None:
+            return
+        key = e.key()
+        if key == Qt.Key.Key_Escape:
             self.reset()
-            self.capture_complete.emit(completed)
-            return 
-        
-        self._render()
-
-
-    def canvasMoveEvent(self, e: QgsMapMouseEvent | None) -> None:
-        """ update preview using curent mouse pos"""
-
-        if e is None or not self._points: 
-            return 
-        cursor = e.mapPoint()
-        self._render(cursor)
-
-    def keyPressEvent(self, e: QKeyEvent | None) -> None:
-        """ handles cancelation, point undo """
-
-        if e is None: 
-            return 
-
-        if e.key() == Qt.Key.Key_Escape: 
-            self.reset()
-            e.accept()
-            return 
-        
-        undo = (Qt.Key.Key_Backspace, Qt.Key.Key_Delete)
-        if e.key() in undo: 
+            self.hint.emit(self.instruction())
+        elif key in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
             self.undo_point()
-            e.accept()
-            return  
+        elif key == Qt.Key.Key_S and len(self._points) < 4:
+            self._advance(None, 0)
+        elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and len(self._points) < 4:
+            remaining = 4 - len(self._points)
+            self._points.extend([None] * remaining)
+            self._visibility.extend([0] * remaining)
+            self._render()
+            self.hint.emit(self.instruction())
+        else:
+            super().keyPressEvent(e)
+            return
+        e.accept()
 
-        super().keyPressEvent(e)
-
-    def undo_point(self) -> None: 
-        """ remove the most recent capture point """
-        if self._points: 
+    def undo_point(self):
+        if self._box_corner is not None:
+            self._box_corner = None
+        elif self._points:
             self._points.pop()
-
+            self._visibility.pop()
         self._render()
+        self.hint.emit(self.instruction())
 
-    def reset(self) -> None: 
-        """ discard and clear preview"""
-
+    def reset(self):
         self._points.clear()
+        self._visibility.clear()
+        self._box_corner = None
         self._clear_preview()
 
     def deactivate(self) -> None: 
@@ -831,7 +865,7 @@ class CaptureTool(QgsMapTool):
                 self._kite, 
                 self._minor_axis, 
                 self._major_axis, 
-                self._vertices
+                *self._markers
                 )
 
     def _clear_preview(self) -> None: 
@@ -846,9 +880,8 @@ class CaptureTool(QgsMapTool):
         self._major_axis.reset(
             Qgis.GeometryType.Line
         )
-        self._vertices.reset(
-            Qgis.GeometryType.Point
-        )
+        for marker in self._markers:
+            marker.reset(Qgis.GeometryType.Point)
 
     def _render(self, cursor: QgsPointXY | None=None) -> None: 
         """ draw the currently available kite components """
@@ -872,44 +905,17 @@ class CaptureTool(QgsMapTool):
                 .destinationCrs()
                 )
         
-        # show clicked points and the moving cursor point 
-        self._vertices.setToGeometry(
-                QgsGeometry.fromMultiPointXY(preview), 
-                canvas_crs
-                )
-
-        #p0 -> p1 arrow before p1 is clicked, the cursor temporarily acts as p1
-        if len(preview) >= 2:
-            arrow_geometry = _arrow_geometry(
-                preview[0],
-                preview[1],
-                self._canvas.mapUnitsPerPixel(),
-            )
-
-            self._major_axis.setToGeometry(
-                arrow_geometry,
-                canvas_crs,
-            )
-
-        # complete kite requires p0, p1, p2, p3 
-        if len(preview) < 4: 
-            return 
-
-        base, tip, left, right = preview[:4]
-
-        self._kite.setToGeometry(
-                QgsGeometry.fromPolygonXY(
-                    [[base, left, tip, right, base]]
-                    ), 
-                canvas_crs 
-                )
-
-        self._minor_axis.setToGeometry(
-                QgsGeometry.fromPolylineXY(
-                    [left, right]
-                    ), 
-                canvas_crs 
-                )
+        known = [p for p in preview if p is not None]
+        show_landmarks(self._markers, preview, [*self._visibility, 2], canvas_crs)
+        if len(preview) >= 2 and all(p is not None for p in preview[:2]):
+            self._major_axis.setToGeometry(_arrow_geometry(*preview[:2], self._canvas.mapUnitsPerPixel()), canvas_crs)
+        if self._box_corner is not None and cursor is not None:
+            self._kite.setToGeometry(QgsGeometry.fromRect(QgsRectangle(self._box_corner, cursor)), canvas_crs)
+        if len(preview) == 4 and all(p is not None for p in preview[2:]):
+            self._minor_axis.setToGeometry(QgsGeometry.fromPolylineXY(preview[2:]), canvas_crs)
+        if len(known) == 4:
+            base, tip, left, right = known
+            self._kite.setToGeometry(QgsGeometry.fromPolygonXY([[base, left, tip, right, base]]), canvas_crs)
 
 
 def _arrow_geometry(
@@ -979,7 +985,11 @@ class EditTool(QgsMapTool):
         self._role_index: int | None = None 
 
         self._points: list[QgsPointXY] = []
-        self._original_points: list[QgsPointXY] = []
+        self._pending_role = None
+        self._pressed_position = None
+        self._drawing_box = False
+        self._box_corner = None
+        self._markers = landmark_markers(canvas)
 
         self._preview = QgsRubberBand(
                 canvas, 
@@ -1015,15 +1025,44 @@ class EditTool(QgsMapTool):
             ):
                 return 
 
+        p = self.toLayerCoordinates(self._annlayer, e.pixelPoint())
+        if self._drawing_box or self._pending_role is not None:
+            selected = self._selected()
+            if selected is None:
+                return
+            pose = TreePose.from_feature(selected)
+            if self._drawing_box:
+                if self._box_corner is None:
+                    self._box_corner = p
+                    self._message_callback("Click the opposite detection box corner", False)
+                    return
+                try:
+                    box = rectangle(self._box_corner, p)
+                except ValueError as error:
+                    self._message_callback(str(error), True)
+                    return
+                self._save(selected.id(), TreePose(pose.points, pose.visibility, box))
+            else:
+                flag = 1 if e.modifiers() & Qt.KeyboardModifier.ShiftModifier else 2
+                self._save(selected.id(), pose.with_point(self._pending_role, p, flag))
+            self._finish_drag()
+            return
         hit = self._nearest_role(e.pixelPoint())
-
-        if hit is None: 
-            self._message_callback("click closer to control point", False)
-            return 
-        (self._feature_id, self._role_index, self._points) = hit 
-        self._original_points = list(self._points)
+        if hit is None:
+            request = QgsFeatureRequest().setFilterRect(QgsRectangle(p, p).buffered(self._canvas.mapUnitsPerPixel()))
+            for feature in self._annlayer.getFeatures(request):
+                if feature.geometry().intersects(QgsGeometry.fromPointXY(p)):
+                    self._annlayer.selectByIds([feature.id()])
+                    pose = TreePose.from_feature(feature)
+                    show_landmarks(self._markers, pose.points, pose.visibility, self._annlayer)
+                    self._message_callback("Tree selected. Press 1–4 for a landmark or B to redraw the box.", False)
+                    return
+            return
+        self._feature_id, self._role_index, self._points = hit
         self._annlayer.selectByIds([self._feature_id])
-
+        self._pressed_position = e.pixelPoint()
+        pose = TreePose.from_feature(self._annlayer.getFeature(self._feature_id))
+        show_landmarks(self._markers, pose.points, pose.visibility, self._annlayer)
         self.setCursor(QCursor(Qt.CursorShape.DragMoveCursor))
 
     def canvasMoveEvent(self, e: QgsMapMouseEvent | None) -> None:
@@ -1059,114 +1098,67 @@ class EditTool(QgsMapTool):
                     e.pixelPoint()
                     )
                 )
-        ann_updated = False 
-        original_measurements = None 
+        feature = self._annlayer.getFeature(self._feature_id)
+        original = TreePose.from_feature(feature)
+        flag = 1 if e.modifiers() & Qt.KeyboardModifier.ShiftModifier else original.visibility[self._role_index]
+        if e.pixelPoint() == self._pressed_position:
+            if flag == original.visibility[self._role_index]:
+                self._finish_drag()
+                return
+            self._points[self._role_index] = original.points[self._role_index]
+        pose = original.with_point(self._role_index, self._points[self._role_index], flag)
+        self._save(self._feature_id, pose)
+        self._finish_drag()
 
-        try: 
-            measurements = measure(
-                    *self._points, 
-                    self._annlayer.crs()    
-                    )
-            original_measurements = measure(
-                    *self._original_points, 
-                    self._annlayer.crs()
-                    )
-            update_kite_geometry(
-                    self._annlayer, 
-                    self._feature_id, 
-                    self._points, 
-                    measurements
-                    ) 
-            ann_updated = True
-            updated_feature = self._annlayer.getFeature(
-                    self._feature_id
-                    )
+    def _selected(self):
+        ids = self._annlayer.selectedFeatureIds()
+        if len(ids) == 1:
+            return self._annlayer.getFeature(ids[0])
+        self._message_callback("SELECT ONE TREE TO EDIT", True)
+        return None
 
-            if not updated_feature.isValid():
-                raise RuntimeError(
-                        "the updated annotation is no longer available"
-                        )
-
-            upsert_fall_vector(
-                    self._fallvecs, 
-                    updated_feature, 
-                    self._points
-                    )
-
-        except Exception as error: 
-            self._points = list(
-                    self._original_points
-                    )
-            rollback_error: Exception | None = None 
-
-            if (
-                    ann_updated 
-                    and original_measurements is not None
-                ):
-                    try:
-                        update_kite_geometry(
-                                self._annlayer, 
-                                self._feature_id, 
-                                self._original_points,
-                                original_measurements
-                                )
-                        ann_updated = True
-                        restore_feature = (
-                                self._annlayer.getFeature(
-                                    self._feature_id
-                                    )
-                                )
-                        if restore_feature.isValid():
-                            upsert_fall_vector(
-                                    self._fallvecs, 
-                                    restore_feature, 
-                                    self._original_points
-                                    )
-                    except Exception as rollback: 
-                        rollback_error = rollback 
-            detail = str(error) 
-
-            if rollback_error is not None: 
-                detail += ( 
-                           "; rollback also failed: "
-                           f"{rollback_error}"
-                           )
-            self._message_callback(
-                    detail, 
-                    True,
-                    )
-
-        else: 
-            self._message_callback(
-                    "tree geometry and measurments updated",
-                    False,
-                ) 
+    def _save(self, fid, pose):
+        try:
+            save_pose(self._annlayer, self._fallvecs, fid, pose)
+        except (ValueError, RuntimeError) as error:
+            self._message_callback(str(error), True)
+        else:
+            show_landmarks(self._markers, pose.points, pose.visibility, self._annlayer)
+            self._message_callback("Tree landmarks and measurements updated", False)
             self.edit_complete.emit()
 
-        finally: 
+    def keyPressEvent(self, e):
+        if e is None:
+            return
+        key = e.key()
+        if key == Qt.Key.Key_Escape:
             self._finish_drag()
-
-    def keyPressEvent(self, e) -> None:
-        """ cancel active drag """
-
-        if e is None: 
-            return 
-
-        if (
-                e.key() == Qt.Key.Key_Escape 
-                and self._feature_id is not None 
-            ): 
-            self._points = list(
-                    self._original_points
-                    )
+        elif key in (Qt.Key.Key_1, Qt.Key.Key_2, Qt.Key.Key_3, Qt.Key.Key_4, Qt.Key.Key_B):
+            if self._selected() is None:
+                return
             self._finish_drag()
-            e.accept()
-            return 
-        super().keyPressEvent(e)
+            if key == Qt.Key.Key_B:
+                self._drawing_box = True
+                self._message_callback("Click two opposite corners of the detection box", False)
+            else:
+                self._pending_role = int(key) - int(Qt.Key.Key_1)
+                self._message_callback(f"{ROLES[self._pending_role]} • click visible, Shift+click obscured, Delete for missing", False)
+        elif key in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete) and self._pending_role is not None:
+            feature = self._selected()
+            if feature is not None:
+                pose = TreePose.from_feature(feature)
+                self._save(feature.id(), pose.with_point(self._pending_role, None, 0))
+            self._finish_drag()
+        else:
+            super().keyPressEvent(e)
+            return
+        e.accept()
 
     def deactivate(self) -> None:
         """ cancel editing when another map tool is selected """
         self._finish_drag()
+        for marker in self._markers:
+            marker.reset(Qgis.GeometryType.Point)
         super().deactivate() 
 
     def clean_up(self) -> None: 
@@ -1176,7 +1168,8 @@ class EditTool(QgsMapTool):
       scene = self._canvas.scene()
 
       if scene is not None: 
-            scene.removeItem(self._preview)
+            for band in (self._preview, *self._markers):
+                scene.removeItem(band)
 
     def _finish_drag(self) -> None: 
         """ ckear current edit op"""
@@ -1185,7 +1178,10 @@ class EditTool(QgsMapTool):
         self._role_index = None 
 
         self._points = []
-        self._original_points = []
+        self._pending_role = None
+        self._pressed_position = None
+        self._drawing_box = False
+        self._box_corner = None
 
         self._preview.reset(
                 Qgis.GeometryType.Polygon
@@ -1241,6 +1237,8 @@ class EditTool(QgsMapTool):
                 points = points_from(feature)
 
                 for role_index, point in enumerate(points):
+                    if point is None:
+                        continue
                     dx = point.x() - click.x()
                     dy = point.y() - click.y()
                     distance = hypot(dx, dy)
@@ -1264,22 +1262,11 @@ class EditTool(QgsMapTool):
         if len(self._points) != 4: 
             return 
 
-        map_points = [
-                self.toMapCoordinates(
-                    self._annlayer, 
-                    point   
-                    )
-                for point in self._points   
-                ]
-
-        base, tip, left, right = map_points 
-        geometry = QgsGeometry.fromPolygonXY(
-                [[base, left, tip, right, base]]
-                )
-        self._preview.setToGeometry(
-                geometry, 
-                None    
-                )
+        original = TreePose.from_feature(self._annlayer.getFeature(self._feature_id))
+        show_landmarks(self._markers, self._points, original.visibility, self._annlayer)
+        if 0 not in original.visibility:
+            base, tip, left, right = self._points
+            self._preview.setToGeometry(QgsGeometry.fromPolygonXY([[base, left, tip, right, base]]), self._annlayer)
 
 #################################################################################################
 ########### EXPORT DIALOG #######################################################################
@@ -1287,11 +1274,23 @@ class EditTool(QgsMapTool):
 
 class ExportDialog(QDialog):
     SETTINGS_KEY =  "treeangle/export/options" 
+
+    @classmethod
+    def select_reviewed_layer(cls, layer):
+        settings = QgsSettings()
+        try:
+            saved = json.loads(str(settings.value(cls.SETTINGS_KEY, "{}")))
+        except (TypeError, ValueError):
+            saved = {}
+        saved = saved if isinstance(saved, dict) else {}
+        saved.update(kite_layer_ids=[layer.id()], selected=False)
+        settings.setValue(cls.SETTINGS_KEY, json.dumps(saved))
     
     def __init__(self, iface, annotation_layer = None) -> None: 
         super().__init__(iface.mainWindow())
         self.iface = iface 
         self.options = None 
+        self.browser = None
         self.setWindowTitle("EXPORT_KITES")
         self.resize(600,610)
         self.project = QgsProject.instance()
@@ -1307,32 +1306,37 @@ class ExportDialog(QDialog):
         self.saved = saved 
         layout = QVBoxLayout(self)
         self.tabs = QTabWidget(self)
-        layout.addWidget(self.tabs)
+        self.columns = QHBoxLayout()
+        self.columns.addWidget(self.tabs, 1)
+        layout.addLayout(self.columns, 1)
         
         self.add_sources(annotation_layer)
         self.add_crop_settings()
         self.add_sample_settings()
         self.add_image_settings()
+        self.add_split_settings()
+        self.add_packaging_settings()
 
 
         buttons = QDialogButtonBox(parent=self)
-        run = buttons.addButton("RUN", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.run_button = buttons.addButton("Run export", QDialogButtonBox.ButtonRole.AcceptRole)
         buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
-        run.setEnabled(self.raster.count() > 0 and self.kites.count() > 0 )
-        if not run.isEnabled():
+        self.run_button.setEnabled(self.raster.count() > 0 and self.kites.count() > 0)
+        if not self.run_button.isEnabled():
             layout.insertWidget(0, self.note(
                 "load a local raster and a TreeAngle kite layer first")
                                 )
     
     def add_crop_settings(self):
-        form = self.tab("crop") 
+        form = self.tab("crop")
+        self.crop_tab = form.parentWidget()
         self.mode = QComboBox(self) 
         for title, value in (("bounding box + padding", "bbox"), 
                              ("square around tree + padding", "square"),
-                             ("fixed square in source pixels", "fixed")):
+                             ("fixed dimensions in source pixels", "fixed")):
             self.mode.addItem(title, value) 
 
         self.mode.setCurrentIndex(max(0, self.mode.findData(self.saved.get("crop_mode", "square"))))  
@@ -1345,8 +1349,11 @@ class ExportDialog(QDialog):
         form.addRow("context padding", self.padding)
         self.minimum = self.integer(0, 100000,self.saved.get("min_padding_pixels", 16), " px")
         form.addRow("min padding", self.minimum)
-        self.fixed = self.integer(1, 16384, self.saved.get("fixed_size", 512), " px per side")
-        form.addRow("fixed crop size", self.fixed)
+        self.fixed = self.integer(1, 16384, self.saved.get("fixed_size", 512), " px")
+        self.height_px = self.integer(0, 16384, self.saved.get("fixed_height") or 0, " px")
+        self.height_px.setSpecialValueText("same as width")
+        form.addRow("fixed width", self.fixed)
+        form.addRow("fixed height", self.height_px)
         self.max_area = QDoubleSpinBox(self)
         self.max_area.setRange(.01, 64)
         self.max_area.setDecimals(2)
@@ -1355,11 +1362,13 @@ class ExportDialog(QDialog):
         form.addRow("max crop area", self.max_area)
         self.mode.currentIndexChanged.connect(self.update_crop)
         self.update_crop()
-        form.addRow(self.note(
-            "crop dimensions use source raster pixels. fixed 512 px crop copies "
-            "a 512 × 512 window without resizing.  "
-            "bounding boxes follow the raster's pixel axes. padding is the larger "
-            "of the percentage and the minimum; it may be reduced at raster edges.")) 
+        form.addRow(self.note("Dimensions use source raster pixels. The maximum PNG edge in Images "
+                              "controls the exported image resolution."))
+        browse = QPushButton("Browse centered crops", self)
+        browse.clicked.connect(self.open_crop_browser)
+        form.addRow(browse)
+        form.addRow(self.note("Browse every target in the chosen kite layers. Selected trees only "
+                              "also applies here. Maximum trees limits the export."))
 
     def add_sources(self, annotation_layer):
         form = self.tab("sources") 
@@ -1368,7 +1377,11 @@ class ExportDialog(QDialog):
             if isinstance(layer, QgsRasterLayer) and layer.isValid() and layer.providerType() == "gdal":
                 self.raster.addItem(layer.name(), layer.id()) 
 
-        self.raster.setCurrentIndex(max(0, self.raster.findData(self.saved.get("raster_id", "")))) 
+        raster_index = self.raster.findData(self.saved.get("raster_id", ""))
+        active = self.iface.activeLayer()
+        if raster_index < 0 and isinstance(active, QgsRasterLayer):
+            raster_index = self.raster.findData(active.id())
+        self.raster.setCurrentIndex(max(0, raster_index))
         form.addRow("raster (GEOTIFF/VRT)", self.raster)
 
         self.kites = QListWidget(self)
@@ -1381,7 +1394,7 @@ class ExportDialog(QDialog):
 
         if preferred not in candidates:
             preferred = annotation_layer 
-        checked = set(self.saved.get("kite_layer_ids", [])) 
+        checked = set(self.saved.get("kite_layer_ids", [])).intersection(layer.id() for layer in candidates)
         if not checked and preferred in candidates:
             checked.add(preferred.id())
         if len(candidates) == 1:
@@ -1425,10 +1438,23 @@ class ExportDialog(QDialog):
         form.addRow(self.note("each export creates a new run folder. existing layer filters will apply."))
 
     def add_image_settings(self):
-        form = self.tab("PNG")
+        form = self.tab("images")
+        self.band_mode = QComboBox(self)
+        self.band_mode.addItems(["RGB", "Single band", "All bands as separate GeoTIFFs"])
+        form.addRow("output bands", self.band_mode)
+        self.single_band = QComboBox(self)
+        form.addRow("source band", self.single_band)
         self.bands = [QComboBox(self) for _ in range(3)]
         for name, combo in zip(("RED", "GREEN", "BLUE"), self.bands):
             form.addRow(name, combo)
+        def show_band_fields(mode):
+            for combo in [self.single_band, *self.bands]:
+                visible = (combo is self.single_band) == (mode == 1)
+                combo.setVisible(visible)
+                form.labelForField(combo).setVisible(visible)
+
+        self.band_mode.currentIndexChanged.connect(show_band_fields)
+        show_band_fields(self.band_mode.currentIndex())
         self.raster.currentIndexChanged.connect(self.fill_bands)
         self.fill_bands()
         self.stretch = QComboBox(self)
@@ -1444,10 +1470,45 @@ class ExportDialog(QDialog):
         form.addRow(self.sides)
         self.review = self.check("save drawn review images", self.saved.get("write_review", True))
         form.addRow(self.review)
-        form.addRow(self.note("Check band choices for multispectral imagery. Defaults use the "
-                               "current RGB renderer when available. PNG colors use the contrast setting "
-                               "above, not every QGIS styling effect. All clean PNGs and one COCO keypoint "
-                               "file go in png/. TIFFs go in tif/. any drawn images go in review/."))
+        self.rotations = self.check("include 90°, 180° and 270° clockwise rotations",
+                                    self.saved.get("export_rotations", False))
+        form.addRow(self.rotations)
+        form.addRow(self.note("RGB keeps all bands in one GeoTIFF. All bands as separate GeoTIFFs "
+                              "also writes a grayscale PNG per band, the RGB PNG and a virtual "
+                              "raster for stacking. Each band's review is grayscale. PNG contrast "
+                              "and sizing apply to the training and review PNGs."))
+
+    def add_packaging_settings(self):
+        form = self.tab("packaging")
+        self.webdataset = self.check("also write WebDataset TAR shards", self.saved.get("webdataset", False))
+        form.addRow(self.webdataset)
+        self.shard_size = self.integer(1, 32768, self.saved.get("shard_size_mib", ExportOptions.shard_size_mib), " MiB")
+        self.shard_size.setEnabled(self.webdataset.isChecked())
+        self.webdataset.toggled.connect(self.shard_size.setEnabled)
+        form.addRow("target shard size", self.shard_size)
+        form.addRow(self.note("Each TAR in shard/ includes the same tiles, annotations and enabled "
+                              "reviews as the loose files. A crop and its rotations stay in one TAR "
+                              "and can exceed the target size."))
+
+    def add_split_settings(self):
+        form = self.tab("splits")
+        saved = self.saved.get("split_percentages")
+        self.split_enabled = self.check("export geographic train / validation / test splits", saved is not None)
+        form.addRow(self.split_enabled)
+        self.percentages = []
+        for name, value in zip(SPLIT_NAMES, saved or DEFAULT_SPLIT_PERCENTAGES):
+            spin = QDoubleSpinBox(self)
+            spin.setRange(0, 100)
+            spin.setSuffix(" %")
+            spin.setValue(value)
+            spin.setEnabled(self.split_enabled.isChecked())
+            self.split_enabled.toggled.connect(spin.setEnabled)
+            form.addRow(name, spin)
+            self.percentages.append(spin)
+        form.addRow(self.note("Percentages must total 100. Crops sharing source pixels or any part "
+                              "of a kite stay together with all their bands and rotations. Each "
+                              "output uses train/, validate/ and test/. Import png/ for the clean "
+                              "images and COCO keypoints. Whole groups can leave a split empty."))
     
     def add_sample_settings(self):
         form = self.tab("sampling")
@@ -1558,15 +1619,22 @@ class ExportDialog(QDialog):
         count = raster.bandCount()
         renderer = raster.renderer()
         defaults = [min(n, count) for n in (1, 2, 3)]
+        gray = renderer.grayBand() if hasattr(renderer, "grayBand") else 1
+        single = count == 1
         if renderer is not None and all(hasattr(renderer, n) for n in ("redBand", "greenBand", "blueBand")):
             defaults = [renderer.redBand(), renderer.greenBand(), renderer.blueBand()]
         if raster.id() == self.saved.get("raster_id"):
             defaults = self.saved.get("rgb_bands", defaults)
-        for combo, default in zip(self.bands, defaults):
+            single = self.saved.get("single_band") is not None
+            if single:
+                gray = self.saved["single_band"]
+        for combo, default in zip([self.single_band, *self.bands], [gray, *defaults]):
             combo.clear()
             for n in range(1, count + 1):
                 combo.addItem(f"{n}: {raster.bandName(n)}", n)
             combo.setCurrentIndex(max(0, combo.findData(default)))
+        separate = raster.id() == self.saved.get("raster_id") and self.saved.get("separate_bands", False)
+        self.band_mode.setCurrentIndex(2 if separate else int(single))
 
 
     def tab(self, title): 
@@ -1599,28 +1667,63 @@ class ExportDialog(QDialog):
             self.output.setText(chosen) 
 
     def update_crop(self): 
-        self.fixed.setEnabled(self.mode.currentData() == "fixed") 
+        fixed = self.mode.currentData() == "fixed"
+        self.fixed.setEnabled(fixed)
+        self.height_px.setEnabled(fixed)
+
+    def open_crop_browser(self, _checked=False):
+        self.tabs.setCurrentWidget(self.crop_tab)
+        if self.browser is None:
+            self.setWindowTitle("TreeAngle — Centered crop browser")
+            self.browser = CropBrowser(self.iface, self.crop_options, self)
+            self.columns.addWidget(self.browser, 2)
+            for widget in (self.mode, self.raster, self.band_mode, self.single_band, *self.bands, self.stretch):
+                widget.currentIndexChanged.connect(self.browser.schedule)
+            for spin in (self.fixed, self.height_px, self.padding, self.minimum, self.max_area, self.png_size):
+                spin.valueChanged.connect(self.browser.schedule)
+            self.kites.itemChanged.connect(self.browser.schedule)
+            self.selected.toggled.connect(self.browser.schedule)
+            self.sides.toggled.connect(self.browser.schedule)
+            screen = self.screen().availableGeometry()
+            self.resize(min(screen.width(), max(self.width(), 1080)), self.height())
+        self.browser.schedule()
+
+    def keyPressEvent(self, event):
+        if self.browser is not None and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            # the editor has already committed its value before the event reaches the dialog
+            focused = self.focusWidget()
+            if isinstance(focused, QPushButton):
+                focused.click()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def crop_options(self):
+        ids = tuple(self.kites.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.kites.count())
+                    if self.kites.item(i).checkState() == Qt.CheckState.Checked)
+        if not ids:
+            raise ValueError("CHOOSE AT LEAST ONE KITE LAYER IN SOURCES")
+        raster_id = self.raster.currentData()
+        if not raster_id or self.project.mapLayer(raster_id) is None:
+            raise ValueError("CHOOSE A LOADED RASTER IN SOURCES")
+        return ExportOptions(
+            raster_id=raster_id, kite_layer_ids=ids, selected=self.selected.isChecked(),
+            crop_mode=self.mode.currentData(), fixed_size=self.fixed.value(), fixed_height=self.height_px.value() or None,
+            padding_fraction=self.padding.value() / 100, min_padding_pixels=self.minimum.value(),
+            max_crop_pixels=round(self.max_area.value() * 1_000_000),
+            rgb_bands=tuple(combo.currentData() for combo in self.bands),
+            single_band=self.single_band.currentData() if self.band_mode.currentIndex() == 1 else None,
+            separate_bands=self.band_mode.currentIndex() == 2, stretch=self.stretch.currentData(),
+            png_max_size=self.png_size.value(), canonicalize_sides=self.sides.isChecked())
 
     def accept(self):
         """ reads raster, kite layers, crop_dimensions, output_folder, and png settings. stores in exportOptions """ 
         try:
-            checked_ids = []
-            for i in range(self.kites.count()):
-                item = self.kites.item(i)
-                if item is not None and item.checkState() == Qt.CheckState.Checked:
-                    layer_id = item.data(Qt.ItemDataRole.UserRole)
-                    if isinstance(layer_id, str):
-                        checked_ids.append(layer_id)
-            ids = tuple(checked_ids)
-            if not ids:
-                raise ValueError("choose at least one kite layer")
+            crop = self.crop_options()
             if not self.output.text().strip():
                 raise ValueError("choose an output folder")
-            raster_id = self.raster.currentData()
-            if not raster_id or self.project.mapLayer(raster_id) is None:
-                raise ValueError("choose a raster that is still loaded")
             selected_count = 0
-            for layer_id in ids:
+            for layer_id in crop.kite_layer_ids:
                 layer = self.project.mapLayer(layer_id)
                 if not isinstance(layer, QgsVectorLayer) or not layer.isValid():
                     raise ValueError("chosen kite layer is no longer available")
@@ -1646,19 +1749,15 @@ class ExportDialog(QDialog):
                     raise ValueError(
                         "Save the sampling-area edits and turn editing off"
                     )
-            options = ExportOptions(
-                raster_id=raster_id, kite_layer_ids=ids,
+            options = replace(crop,
                 output_parent=str(Path(self.output.text().strip()).expanduser().absolute()),
-                limit=self.limit.value() or None, selected=self.selected.isChecked(),
+                limit=self.limit.value() or None,
                 include_tree_crops=self.include_trees.isChecked(), 
                 tag_fields=tuple(name.strip() for name in self.tag_fields.text().split(",") if name.strip()),
-                padding_fraction=self.padding.value() / 100,
-                min_padding_pixels=self.minimum.value(), crop_mode=self.mode.currentData(),
-                fixed_size=self.fixed.value(), max_crop_pixels=round(self.max_area.value() * 1_000_000),
-                rgb_bands = tuple(combo.currentData() for combo in self.bands), 
-                stretch = self.stretch.currentData(), 
-                png_max_size = self.png_size.value(), 
-                canonicalize_sides=self.sides.isChecked(), 
+                webdataset=self.webdataset.isChecked(),
+                shard_size_mib=self.shard_size.value(),
+                split_percentages=tuple(spin.value() for spin in self.percentages) if self.split_enabled.isChecked() else None,
+                export_rotations=self.rotations.isChecked(),
                 write_review=self.review.isChecked(), 
                 sample_area_layer_id = (
                     area_layer.id() 

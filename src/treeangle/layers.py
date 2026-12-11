@@ -34,8 +34,10 @@ from qgis.core import (
         QgsVectorLayer
         )
 
-from .geometry import KiteMetrics 
+from .landmarks import BOX_FIELD, LINK_FIELD, VIS_FIELDS, TreePose, value
+from .geometry import KiteMetrics, measure
 from .damage_classes import (
+        DAMAGE_FIELDS,
         Confidence,
         GroundType,
         DamageClass, 
@@ -160,9 +162,30 @@ def _ann_kite_fields() -> QgsFields:
             QgsField("mosaic_id", STRING_FIELD, len=128),
             QgsField("bundle_id", STRING_FIELD, len=128),
         )
-    for field in definitions:
+    for field in (*definitions, *pose_fields()):
         fields.append(field)
     return fields
+
+
+def pose_fields():
+    return [*(QgsField(name, QMetaType.Type.Int) for name in VIS_FIELDS),
+            QgsField(BOX_FIELD, STRING_FIELD), QgsField(LINK_FIELD, STRING_FIELD)]
+
+
+def ensure_pose_fields(layer):
+    missing = [f for f in pose_fields() if layer.fields().indexOf(f.name()) < 0]
+    if not missing:
+        return
+    if layer.isEditable():
+        layer.beginEditCommand("add landmark fields")
+        if not all(layer.addAttribute(f) for f in missing):
+            layer.destroyEditCommand()
+            raise RuntimeError("COULD NOT ADD LANDMARK FIELDS")
+        layer.endEditCommand()
+    elif not data_provider(layer).addAttributes(missing):
+        raise RuntimeError("COULD NOT ADD LANDMARK FIELDS")
+    layer.updateFields()
+
 
 def is_kite(layer) -> bool: 
     if not isinstance(layer, QgsVectorLayer) or not layer.isValid():
@@ -170,7 +193,7 @@ def is_kite(layer) -> bool:
     if layer.geometryType() != Qgis.GeometryType.Polygon: 
         return False 
     names = (field.name() for field in layer.fields().toList()) 
-    return field_names("annkite").issubset(names)
+    return (field_names("annkite") - {*VIS_FIELDS, BOX_FIELD, LINK_FIELD}).issubset(names)
 
 def open_layer(
         path: str, 
@@ -285,11 +308,9 @@ def source_from(layer: QgsVectorLayer) -> RasterSource:
         crs_authid=str(layer.customProperty("treeangle/source_crs", "")),
     )
 
-def points_from(feature: QgsFeature) -> list[QgsPointXY]:
-    return [
-            QgsPointXY(float(feature[x_field]), float(feature[y_field]))
-            for x_field, y_field in ROLE_FIELDS
-            ]
+def points_from(feature: QgsFeature):
+    return list(TreePose.from_feature(feature).points)
+
 
 def kite_geometry(points: list[QgsPointXY]) -> QgsGeometry: 
     if len(points) != 4: 
@@ -303,7 +324,12 @@ def create_kite_feature(
         measurements: KiteMetrics, 
         damage_class: DamageClass, 
         source: RasterSource,
+        *, pose=None,
     ) -> QgsFeature:
+    if pose is None:
+        pose = TreePose(tuple(points), (2, 2, 2, 2))
+    if pose.box is not None or 1 in pose.visibility:
+        ensure_pose_fields(layer)
     now = _utc_now() 
     values: dict[str, object] = {
             "tree_id": str(uuid4()), 
@@ -318,12 +344,12 @@ def create_kite_feature(
             "mosaic_id": damage_class.mosaic_id, 
             "bundle_id": damage_class.bundle_id,
             "tile_id": damage_class.tile_id,
-            **_point_values(points),
+            **pose.fields(),
             **_metric_values(measurements),
             **damage_class.attributes.as_storage_dict(),
         }
     feature = QgsFeature(layer.fields())
-    feature.setGeometry(kite_geometry(points))
+    feature.setGeometry(pose.geometry())
     for name, value in values.items():
         if layer.fields().indexOf(name) >= 0: 
             feature[name] = value 
@@ -352,52 +378,43 @@ def delete_feature_now(layer: QgsVectorLayer, feature_id: int) -> None:
     layer.updateExtents()
     layer.triggerRepaint()
 
-def update_kite_geometry(
-        layer: QgsVectorLayer, 
-        feature_id: int, 
-        points: list[QgsPointXY], 
-        measurements: KiteMetrics, 
-        ) -> None: 
-    geometry = kite_geometry(points)
-    values = {
-            **_point_values(points), 
-            **_metric_values(measurements), 
-            "updated_at": _utc_now()
-            }
-    indexed_values = {
-            layer.fields().indexOf(name): value 
-            for name, value in values.items() 
-            if layer.fields().indexOf(name) >= 0
-            }
+def update_kite_geometry(layer, feature_id, points, measurements, *, pose=None):
+    if pose is None:
+        original = TreePose.from_feature(layer.getFeature(feature_id))
+        pose = TreePose(tuple(points), original.visibility, original.box)
+    if pose.box is not None or 1 in pose.visibility:
+        ensure_pose_fields(layer)
+    values = {**pose.fields(), **_metric_values(measurements), "updated_at": _utc_now()}
+    _write_kite(layer, feature_id, pose.geometry(), values)
+
+
+def _write_kite(layer, feature_id, geometry, values):
+    indexed = {layer.fields().indexOf(name): v for name, v in values.items()
+               if layer.fields().indexOf(name) >= 0}
     if layer.isEditable():
-        layer.beginEditCommand("move kite points as needed")
-        geometry_ok = layer.changeGeometry(feature_id, geometry)
-        attributes_ok = all(
-                layer.changeAttributeValue(feature_id, index, value)
-                for index, value in indexed_values.items()
-                )
-        if geometry_ok and attributes_ok: 
+        layer.beginEditCommand("edit tree landmarks")
+        if layer.changeGeometry(feature_id, geometry) and layer.changeAttributeValues(feature_id, indexed):
             layer.endEditCommand()
         else:
             layer.destroyEditCommand()
-            raise RuntimeError("qgis coult not update selection...")
-    else: 
-        provider = data_provider(layer)
-        geometry_ok = provider.changeGeometryValues({feature_id: geometry})
-        attributes_ok = provider.changeAttributeValues({feature_id: indexed_values})
-        if not (geometry_ok and attributes_ok):
-            raise RuntimeError("the gpkg provider could not update selection")
-
+            raise RuntimeError("COULD NOT UPDATE THE TREE")
+    elif not data_provider(layer).changeFeatures({feature_id: indexed}, {feature_id: geometry}):
+        raise RuntimeError("COULD NOT UPDATE THE TREE")
+    layer.updateExtents()
     layer.triggerRepaint()
 
-def _point_values(points: list[QgsPointXY]) -> dict[str, float]:
-    if len(points) != 4:
-        raise ValueError("a kite needs four points!")
-    values: dict[str, float] = {}
-    for point, (x_field, y_field) in zip(points, ROLE_FIELDS):
-        values[x_field] = point.x()
-        values[y_field] = point.y()
-    return values 
+
+def save_pose(layer, vectors, fid, pose):
+    original = layer.getFeature(fid)
+    metrics = measure(*pose.points, layer.crs(), explicit_box=pose.box is not None)
+    update_kite_geometry(layer, fid, pose.points, metrics, pose=pose)
+    try:
+        upsert_fall_vector(vectors, layer.getFeature(fid), pose.points)
+    except Exception:
+        names = [*pose.fields(), *_metric_values(metrics), "updated_at"]
+        _write_kite(layer, fid, original.geometry(), {k: value(original, k) for k in names})
+        raise
+
 
 def _metric_values(measurements: KiteMetrics) -> dict[str, object]:
     
@@ -709,10 +726,9 @@ def _configure_fall_vector_layer(layer: QgsVectorLayer) -> None:
         layer.triggerRepaint()
 
 def fall_vector_geometry(points: list[QgsPointXY]) -> QgsGeometry: 
-        """ build major acis: p0 base, p1 tip"""
-
-        if len(points) != 4: 
-            raise ValueError(" fall vector requires four kite points")
+        """build the major axis from base to tip"""
+        if len(points) != 4 or points[0] is None or points[1] is None or points[0] == points[1]:
+            raise ValueError("A FALL VECTOR REQUIRES A DISTINCT BASE AND TIP")
 
         return QgsGeometry.fromPolylineXY([points[0], points[1]])
 
@@ -721,7 +737,8 @@ def create_fall_vector_feature(
         annotation_feature: QgsFeature, 
         points: list[QgsPointXY], 
     ) -> QgsFeature: 
-    values = _copied_values(annotation_feature)
+    values = {name: annotation_feature[name] for name in vector_layer.fields().names()
+              if name != "fid" and annotation_feature.fields().indexOf(name) >= 0}
     values["tree_id"] = _tree_id(annotation_feature)
     values.setdefault("schema_version", SCHEMA_VERSION)
     feature = QgsFeature(vector_layer.fields())
@@ -735,10 +752,14 @@ def upsert_fall_vector(
         vector_layer: QgsVectorLayer, 
         annotation_feature: QgsFeature, 
         points: list[QgsPointXY]
-    ) -> int: 
+    ) -> int | None:
     tree_id = _tree_id(annotation_feature)
-    replacement = create_fall_vector_feature(vector_layer, annotation_feature, points)
     existing = _feature_for_tree_id(vector_layer, tree_id)
+    if points[0] is None or points[1] is None or points[0] == points[1]:
+        if existing is not None:
+            delete_feature_now(vector_layer, existing.id())
+        return None
+    replacement = create_fall_vector_feature(vector_layer, annotation_feature, points)
     if existing is None:
         return _add_vector_feature(vector_layer, replacement)
     feature_id = int(existing.id())
@@ -771,13 +792,8 @@ def synchronize(
 
             annotation_tree_ids.add(tree_id)
 
-            upsert_fall_vector(
-                vector_layer,
-                annotation_feature,
-                points,
-            )
-
-            count += 1
+            if upsert_fall_vector(vector_layer, annotation_feature, points) is not None:
+                count += 1
             annotation_feature = QgsFeature()
     finally:
         iterator.close()
@@ -815,17 +831,6 @@ def _tree_id(annotation_feature: QgsFeature) -> str:
         if not tree_id: 
             raise ValueError("the annotation feature does not have a tree_id")
         return tree_id 
-
-def _copied_values(annotation_features: QgsFeature) -> dict[str, object]:
-        annotation_names = {
-                field.name() 
-                for field in annotation_features.fields().toList() 
-                }
-        return {
-                name: annotation_features[name]
-                for name in FALL_VECTOR_FIELDS 
-                if name in annotation_names
-            }
 
 def _feature_for_tree_id(
     vector_layer: QgsVectorLayer,
@@ -871,7 +876,7 @@ def _update_vector_feature(
 
         indexed_values = {
                   vector_layer.fields().indexOf(name): replacement[name]
-                  for name in FALL_VECTOR_FIELDS
+                  for name in (*FALL_VECTOR_FIELDS, *DAMAGE_FIELDS)
                   if vector_layer.fields().indexOf(name) >= 0
             } 
 
@@ -889,14 +894,9 @@ def _update_vector_feature(
                 raise RuntimeError("QGIS could not update the fall vector")
         else:
             provider = data_provider(vector_layer)
-            geometry_ok = provider.changeGeometryValues(
-                {vector_feature_id: replacement.geometry()}
-            )
-            attributes_ok = provider.changeAttributeValues(
-                {vector_feature_id: indexed_values}
-            )
-            if not (geometry_ok and attributes_ok):
-                raise RuntimeError("the GeoPackage provider could not update the fall vector")
+            if not provider.changeFeatures({vector_feature_id: indexed_values},
+                                           {vector_feature_id: replacement.geometry()}):
+                raise RuntimeError("COULD NOT UPDATE THE FALL VECTOR")
         vector_layer.updateExtents()
         vector_layer.triggerRepaint()
 

@@ -61,7 +61,22 @@ class ExportOptions:
 
     sample_seed: int = 37
     sample_max_attempts: int = 500
-    
+
+    single_band: int | None = None
+    split_percentages: tuple[float, float, float] | None = None
+    export_rotations: bool = False
+    separate_bands: bool = False
+    webdataset: bool = False
+    shard_size_mib: int = 512
+    fixed_height: int | None = None
+
+    @property
+    def fixed_dimensions(self):
+        return self.fixed_size, self.fixed_size if self.fixed_height is None else self.fixed_height
+
+    @property
+    def png_bands(self):
+        return self.rgb_bands if self.single_band is None else (self.single_band,)
 
     def validate(self):
         """ validate exportOptions and check for logical consistency """
@@ -84,10 +99,24 @@ class ExportOptions:
         if self.limit is not None and (isinstance(self.limit, bool) or
                                       not isinstance(self.limit, int) or self.limit < 1):
             raise ValueError("limit must be a positive integer or None")
-        if len(self.rgb_bands) != 3 or any(type(n) is not int or n<1 for n in self.rgb_bands):
-            raise ValueError("inproper values for band numbers, needs to be based 1")
-        if self.crop_mode == "fixed" and self.fixed_size ** 2 > self.max_crop_pixels:
-            raise ValueError("fixed size exceeds the maximum crop area")
+        if len(self.rgb_bands) != 3 or any(type(n) is not int or n < 1 for n in self.rgb_bands):
+            raise ValueError("CHOOSE THREE RGB BAND NUMBERS STARTING AT 1")
+        if self.single_band is not None and (type(self.single_band) is not int or self.single_band < 1):
+            raise ValueError("CHOOSE A SINGLE BAND NUMBER STARTING AT 1")
+        if self.separate_bands and self.single_band is not None:
+            raise ValueError("CHOOSE EITHER ONE SOURCE BAND OR ALL SOURCE BANDS")
+        if type(self.shard_size_mib) is not int or self.shard_size_mib < 1:
+            raise ValueError("SHARD SIZE MUST BE A POSITIVE WHOLE NUMBER OF MIB")
+        if self.split_percentages is not None:
+            percentages = self.split_percentages
+            if (len(percentages) != 3
+                    or any(type(p) not in (int, float) or not 0 <= p <= 100 for p in percentages)
+                    or not math.isclose(sum(percentages), 100, rel_tol=0, abs_tol=1e-8)):
+                raise ValueError("TRAIN, VALIDATION AND TEST PERCENTAGES MUST TOTAL 100%")
+        if self.fixed_height is not None and (type(self.fixed_height) is not int or self.fixed_height < 1):
+            raise ValueError("FIXED CROP HEIGHT MUST BE A POSITIVE INTEGER")
+        if self.crop_mode == "fixed" and math.prod(self.fixed_dimensions) > self.max_crop_pixels:
+            raise ValueError("FIXED DIMENSIONS EXCEED THE MAXIMUM CROP AREA")
 
 
 def export_training_pairs(iface, options):

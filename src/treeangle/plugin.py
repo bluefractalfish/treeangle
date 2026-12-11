@@ -23,6 +23,7 @@ except ImportError:
     from qgis.PyQt.QtWidgets import QAction
 
 from qgis.PyQt.QtWidgets import (
+    QApplication,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -62,6 +63,8 @@ from .frontend import (
 )
 from .export import export_training_pairs
 from .geometry import measure
+from .landmarks import TreePose
+from .review import import_review
 from .layers import (
     RasterSource,
     add_feature_now,
@@ -139,6 +142,7 @@ class TreeAnglePlugin:
         self.select_action: QAction | None = None  
         self.export_action = None 
         self._export_job = None 
+        self._export_dialog = None
 
         self.edit_class_action = None 
         self.delete_class_action = None 
@@ -163,6 +167,9 @@ class TreeAnglePlugin:
                 "TreeAngleAttributeTools"
                 ) 
 
+        self._place_toolbars()
+        self.iface.initializationCompleted.connect(self._place_toolbars)
+
         # add actions  
         #=============================================#
         # open or create GPKG to store annotations
@@ -178,10 +185,12 @@ class TreeAnglePlugin:
         self.initSelector() 
         # 
 
+        self._create_action("Browse centered crops", self.show_crop_browser)
         self.export_action = self._create_action(
                 "EXPORT_KITES>", 
                 self.show_export_dialog
                 )
+        self._create_action("IMPORT ROBOFLOW REVIEW", self.import_roboflow_review)
 
         self.initAnnotationFields()
         #=============================================#
@@ -220,6 +229,14 @@ class TreeAnglePlugin:
         self.toolbar.addAction(history_action)
         self.history_dock.show()
     
+    def _place_toolbars(self) -> None:
+        window = self.iface.mainWindow()
+        bottom = Qt.ToolBarArea.BottomToolBarArea
+        # bottom rows are added from the status bar toward the map
+        window.addToolBar(bottom, self.attribute_toolbar)
+        window.addToolBarBreak(bottom)
+        window.addToolBar(bottom, self.toolbar)
+
     def initAnnotationFields(self) -> None: 
         """ceate optional batch/capture attribute dropdowns."""
         
@@ -351,6 +368,9 @@ class TreeAnglePlugin:
 
     def unload(self) -> None: 
         """ removes menu items """
+        self.iface.initializationCompleted.disconnect(self._place_toolbars)
+        if self._export_dialog is not None:
+            self._export_dialog.reject()
         job = self._export_job
 
         if job is not None and not job.done:
@@ -453,28 +473,89 @@ class TreeAnglePlugin:
         self.actions.append(action)
         return action
 
-    def show_export_dialog(self, _checked=False): 
-        if self._export_job is not None and not self._export_job.done:
-            self._message("an export is already exporting") 
-            return 
+    def import_roboflow_review(self, _checked=False):
+        layer = self._current_annotation_layer()
+        if layer is None:
+            self._message("SELECT THE TREEANGLE KITE LAYER TO UPDATE", error=True)
+            return
+        parent = self.iface.mainWindow()
+        manifest, _ = QFileDialog.getOpenFileName(
+            parent, "Original TreeAngle crop run • choose manifest.json",
+            str(self._default_output_directory()), "TreeAngle crop manifest (manifest.json)")
+        if not manifest:
+            return
+        reviewed = QFileDialog.getExistingDirectory(
+            parent, "Extracted Roboflow COCO Keypoint dataset or split • original-size images",
+            str(Path(manifest).parent))
+        if not reviewed:
+            return
+        output = QFileDialog.getExistingDirectory(
+            parent, f"Save a new reviewed copy of {layer.name()} in this folder",
+            str(Path(manifest).parent.parent))
+        if not output:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            result = import_review(layer, manifest, reviewed, output)
+            kites = open_layer(str(result["kites"]), layer.crs(), source_from(layer))
+            vectors = open_fall_vectors(result["vectors"], layer.crs())
+        except Exception as error:
+            self._message(f"REVIEW IMPORT FAILED. {error}", error=True)
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        for tool in (self.capture_tool, self.edit_tool):
+            if tool is not None and self.canvas.mapTool() is tool:
+                self.canvas.unsetMapTool(tool)
+        name = result["kites"].parent.name
+        kites.setName(f"{name} kites")
+        vectors.setName(f"{name} fall vectors")
+        project = QgsProject.instance()
+        project.addMapLayer(vectors)
+        project.addMapLayer(kites)
+        self.fall_vector_layer = vectors
+        self._set_annotation_layer(kites)
+        self.iface.setActiveLayer(kites)
+        ExportDialog.select_reviewed_layer(kites)
+        self._message(f"{result['images']} reviewed images. {result['added']} added trees, "
+                      f"{result['corrected']} corrected, {result['ambiguous']} ambiguous boxes kept separate. "
+                      f"{result['total']} trees in {result['kites']}")
 
-        dialog = None
+    def show_crop_browser(self, _checked=False):
+        self.show_export_dialog(browse=True)
 
-        try: 
-            # shows export dialog 
-            dialog = ExportDialog(
-                self.iface,
-                self.annotation_layer,
-            )
+    def show_export_dialog(self, _checked=False, *, browse=False):
+        busy = self._export_job is not None and not self._export_job.done
+        if busy and not browse:
+            self._message("AN EXPORT IS ALREADY RUNNING")
+            return
 
-            if not _exec_dialog(dialog) or dialog.options is None:
+        if self._export_dialog is None:
+            try:
+                self._export_dialog = ExportDialog(self.iface, self.annotation_layer)
+            except Exception as error:
+                self._message(f"COULD NOT OPEN CROP SETTINGS: {error}", error=True)
                 return
+            self._export_dialog.finished.connect(self._export_dialog_finished)
+        dialog = self._export_dialog
+        if busy:
+            dialog.run_button.setEnabled(False)
+        if browse:
+            if dialog.browser is None:
+                dialog.mode.setCurrentIndex(dialog.mode.findData("fixed"))
+            dialog.open_crop_browser()
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
-            # starts export job with options from dialog 
-            self._export_job = export_training_pairs(
-                self.iface,
-                dialog.options,
-            )
+    def _export_dialog_finished(self, result):
+        dialog = self._export_dialog
+        self._export_dialog = None
+        dialog.deleteLater()
+        if result != QDialog.DialogCode.Accepted or dialog.options is None:
+            return
+        try:
+            self._export_job = export_training_pairs(self.iface, dialog.options)
 
             self._export_job.finished.connect(
                 self._export_finished
@@ -489,29 +570,30 @@ class TreeAnglePlugin:
                 error=True,
             )
 
-        finally:
-            if dialog is not None:
-                dialog.deleteLater()
-
     def _export_finished(self, result):
         self._export_job = None
+        if self._export_dialog is not None:
+            dialog = self._export_dialog
+            dialog.run_button.setEnabled(dialog.raster.count() > 0 and dialog.kites.count() > 0)
 
         if self.export_action is not None:
             self.export_action.setEnabled(True)
 
-        if not result["finalized"]:
-            status = "export incomplete"
-        elif result["cancelled"]:
+        if result["cancelled"]:
             status = "export cancelled"
+        elif not result["finalized"] or result["failed"]:
+            status = "export incomplete"
         else:
             status = "export finished"
 
         message = (
             f"{status}: "
-            f"{result['exported']} crops, "
+            f"{result['exported']} crops, {result['png_images']} training PNGs, "
             f"{result['failed']} errors.\n"
             f"output: {result['output_dir']}"
         )
+        if result.get("split_counts"):
+            message += "\n" + ", ".join(f"{split} {count}" for split, count in result["split_counts"].items())
 
         if result["errors"]:
             message += (
@@ -993,6 +1075,7 @@ class TreeAnglePlugin:
             self.capture_tool = CaptureTool(
                 self.canvas
             )
+            self.capture_tool.hint.connect(self.iface.statusBarIface().showMessage)
             self.capture_tool.capture_complete.connect(
                 self._finish_capture
             )
@@ -1024,7 +1107,7 @@ class TreeAnglePlugin:
 
         self._message(
                 f"damage_class '{class_name}' "
-                "inscribe fallen tree in kite. "
+                "Click base, tip, left, right. Shift+click obscured, S skips a point, Enter finishes with a box."
                 )
 
     def activate_edit(self, checked: bool = True) -> None: 
@@ -1070,7 +1153,7 @@ class TreeAnglePlugin:
         self.canvas.setMapTool(self.edit_tool)
         self._set_checked(self.edit_action, True)
         self._set_checked(self.capture_action, False)
-        self._message("drag any point to new location.")
+        self._message("Drag a landmark, or select a tree and press 1–4 to place or clear a role. B edits the detection box.")
     
     def _finish_capture(self, map_points) -> None: 
         layer = self.annotation_layer 
@@ -1082,7 +1165,7 @@ class TreeAnglePlugin:
         if active_class is None: 
             self._message("select or create damage class before annotating.", error=True)
             return 
-        if len(map_points) != 4: 
+        if not isinstance(map_points, TreePose) and len(map_points) != 4:
             self._message("four capture points are expected.", error=True)
             return 
         
@@ -1093,21 +1176,17 @@ class TreeAnglePlugin:
                     layer.crs(), 
                     QgsProject.instance().transformContext(), 
                     )
-            layer_points = [transform.transform(point) for point in map_points]
-            metrics = measure(*layer_points, layer.crs())
+            captured = map_points if isinstance(map_points, TreePose) else TreePose(tuple(map_points), (2, 2, 2, 2))
+            pose = captured.transformed(transform)
+            layer_points = pose.points
+            metrics = measure(*layer_points, layer.crs(), explicit_box=pose.box is not None)
         except Exception as error: 
             self._message(str(error), error=True)
             return 
 
-        feature = create_kite_feature(
-                layer, 
-                layer_points, 
-                metrics, 
-                active_class, 
-                source_from(layer)
-                )
-        feature_id = None 
-        try: 
+        feature_id = None
+        try:
+            feature = create_kite_feature(layer, layer_points, metrics, active_class, source_from(layer), pose=pose)
             feature_id = add_feature_now(layer, feature)
             upsert_fall_vector(vector_layer, feature, layer_points)
         except(ValueError, RuntimeError) as e:

@@ -219,6 +219,9 @@ class AttributeForm:
                 "crown_intactness": self.intactness.value, 
                 }
 
+DAMAGE_FIELDS = ("damage_class_id", "damage_class_name", *AttributeForm().as_storage_dict())
+
+
 @dataclass(frozen=True, slots=True)
 class DamageClass:
     """ named damage template selected once and copied to many trees."""
