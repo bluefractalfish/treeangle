@@ -18,7 +18,7 @@ from qgis.PyQt.QtCore import Qt, QObject, QPointF, QMetaType, QTimer, pyqtSignal
 from qgis.PyQt.QtGui import QColor, QImage, QPainter, QPen 
 from qgis.PyQt.QtWidgets import (
         QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-            QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+            QFileDialog, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                 QListWidgetItem, QMessageBox, QPushButton, QSpinBox, QTabWidget,
                     QVBoxLayout, QWidget, QProgressDialog
                     )
@@ -35,7 +35,7 @@ from .collector import (
         )
 from .export import ExportOptions
 from .crop_browser import CropBrowser
-from .splits import DEFAULT_SPLIT_PERCENTAGES, SPLIT_NAMES
+from .splits import DEFAULT_SPLIT_PERCENTAGES, ROTATION_CHOICES, SPLIT_NAMES, SplitRule, split_rules_from_settings
 
 
 from enum import Enum  
@@ -563,7 +563,6 @@ class TreeDock(QDockWidget):
         self._table.setRowCount(0)
 
         if layer is None or not layer.isValid(): 
-            self.setWindowTitle("TREE HISTORY")
             return 
 
         records: list[
@@ -653,7 +652,6 @@ class TreeDock(QDockWidget):
                         item,
                     )
 
-        self.setWindowTitle(f"TREE_HISTORY")
 
     def _row_clicked(self, row: int, _column: int) -> None:
         """emits feature ID stored in clicked row"""
@@ -1272,6 +1270,70 @@ class EditTool(QgsMapTool):
 ########### EXPORT DIALOG #######################################################################
 #################################################################################################
 
+def size_limit_spin(parent, value, suffix=""):
+    spin = QDoubleSpinBox(parent)
+    spin.setRange(0, 1_000_000)
+    spin.setDecimals(2)
+    spin.setSpecialValueText("Off")
+    spin.setSuffix(suffix)
+    spin.setValue(value)
+    return spin
+
+
+class SplitRuleEditor(QWidget):
+    def __init__(self, percentage, rule, parent):
+        super().__init__(parent)
+        form = QFormLayout(self)
+        self.percentage = QDoubleSpinBox(self)
+        self.percentage.setRange(0, 100)
+        self.percentage.setSuffix(" %")
+        self.percentage.setValue(percentage)
+        form.addRow("Share of original crops", self.percentage)
+        self.measure = QComboBox(self)
+        self.measure.addItem("Base-to-tip length (metres)", "length_m")
+        self.measure.addItem("Longest box side (PNG pixels)", "box_px")
+        self.measure.setCurrentIndex(max(0, self.measure.findData(rule.size_measure)))
+        form.addRow("Tree size measure", self.measure)
+        grid = QGridLayout()
+        for column, label in enumerate(("Apply to", "Min size", "Max size", "Min keypoints")):
+            grid.addWidget(QLabel(label, self), 0, column)
+        self.min_size, self.max_size, self.min_keypoints = self.add_limits(
+            grid, 1, "Every kite", rule.min_size, rule.max_size, rule.min_keypoints)
+        self.target_min_size, self.target_max_size, self.target_min_keypoints = self.add_limits(
+            grid, 2, "Target kite", rule.target_min_size, rule.target_max_size, rule.target_min_keypoints)
+        form.addRow(grid)
+        self.measure.currentIndexChanged.connect(self.update_units)
+        self.update_units()
+        self.rotations = QComboBox(self)
+        for key, title in ROTATION_CHOICES.items():
+            self.rotations.addItem(title, key)
+        self.rotations.setCurrentIndex(max(0, self.rotations.findData(rule.rotations)))
+        form.addRow("Extra clockwise rotations", self.rotations)
+
+    def add_limits(self, grid, row, scope, low, high, points):
+        grid.addWidget(QLabel(scope, self), row, 0)
+        minimum, maximum = size_limit_spin(self, low), size_limit_spin(self, high)
+        count = QSpinBox(self)
+        count.setRange(0, 4)
+        count.setValue(points)
+        for column, (widget, label) in enumerate(((minimum, "minimum size"), (maximum, "maximum size"),
+                                                  (count, "minimum keypoints")), 1):
+            widget.setAccessibleName(f"{scope} {label}")
+            grid.addWidget(widget, row, column)
+        return minimum, maximum, count
+
+    def update_units(self):
+        unit = " m" if self.measure.currentData() == "length_m" else " px"
+        for spin in (self.min_size, self.max_size, self.target_min_size, self.target_max_size):
+            spin.setSuffix(unit)
+
+    def rule(self):
+        return SplitRule(size_measure=self.measure.currentData(), rotations=self.rotations.currentData(),
+                         min_size=self.min_size.value(), max_size=self.max_size.value(),
+                         min_keypoints=self.min_keypoints.value(), target_min_size=self.target_min_size.value(),
+                         target_max_size=self.target_max_size.value(), target_min_keypoints=self.target_min_keypoints.value())
+
+
 class ExportDialog(QDialog):
     SETTINGS_KEY =  "treeangle/export/options" 
 
@@ -1291,7 +1353,7 @@ class ExportDialog(QDialog):
         self.iface = iface 
         self.options = None 
         self.browser = None
-        self.setWindowTitle("EXPORT_KITES")
+        self.setWindowTitle("EXPORT KITES")
         self.resize(600,610)
         self.project = QgsProject.instance()
 
@@ -1360,6 +1422,12 @@ class ExportDialog(QDialog):
         self.max_area.setSuffix(" megapixels")
         self.max_area.setValue(float(self.saved.get("max_crop_pixels", 16_000_000)) / 1_000_000)
         form.addRow("max crop area", self.max_area)
+        self.edge_width = size_limit_spin(self, self.saved.get("edge_min_width_px", 0), " px")
+        self.edge_height = size_limit_spin(self, self.saved.get("edge_min_height_px", 0), " px")
+        form.addRow("Minimum clipped neighbor width", self.edge_width)
+        form.addRow("Minimum clipped neighbor height", self.edge_height)
+        form.addRow(self.note("An edge-cut neighbor below either limit is omitted from the labels. "
+                              "Limits use the original orientation at the final PNG resolution."))
         self.mode.currentIndexChanged.connect(self.update_crop)
         self.update_crop()
         form.addRow(self.note("Dimensions use source raster pixels. The maximum PNG edge in Images "
@@ -1435,7 +1503,10 @@ class ExportDialog(QDialog):
         layout.addWidget(self.output, 1 ) 
         layout.addWidget(browse)
         form.addRow("output folder", row) 
-        form.addRow(self.note("each export creates a new run folder. existing layer filters will apply."))
+        self.run_name = QLineEdit(self)
+        self.run_name.setPlaceholderText("Automatic timestamp")
+        form.addRow("Run folder name", self.run_name)
+        form.addRow(self.note("Each export creates a new folder inside the output folder. Existing layer filters apply."))
 
     def add_image_settings(self):
         form = self.tab("images")
@@ -1470,7 +1541,7 @@ class ExportDialog(QDialog):
         form.addRow(self.sides)
         self.review = self.check("save drawn review images", self.saved.get("write_review", True))
         form.addRow(self.review)
-        self.rotations = self.check("include 90°, 180° and 270° clockwise rotations",
+        self.rotations = self.check("include 90°, 180° and 270° clockwise rotations for unsplit exports",
                                     self.saved.get("export_rotations", False))
         form.addRow(self.rotations)
         form.addRow(self.note("RGB keeps all bands in one GeoTIFF. All bands as separate GeoTIFFs "
@@ -1495,20 +1566,27 @@ class ExportDialog(QDialog):
         saved = self.saved.get("split_percentages")
         self.split_enabled = self.check("export geographic train / validation / test splits", saved is not None)
         form.addRow(self.split_enabled)
+        tabs = QTabWidget(self)
+        form.addRow(tabs)
+        try:
+            rules = split_rules_from_settings(self.saved.get("split_rules", {}))
+        except (ValueError, TypeError):
+            rules = split_rules_from_settings({})
+        self.split_editors = {}
         self.percentages = []
         for name, value in zip(SPLIT_NAMES, saved or DEFAULT_SPLIT_PERCENTAGES):
-            spin = QDoubleSpinBox(self)
-            spin.setRange(0, 100)
-            spin.setSuffix(" %")
-            spin.setValue(value)
-            spin.setEnabled(self.split_enabled.isChecked())
-            self.split_enabled.toggled.connect(spin.setEnabled)
-            form.addRow(name, spin)
-            self.percentages.append(spin)
-        form.addRow(self.note("Percentages must total 100. Crops sharing source pixels or any part "
-                              "of a kite stay together with all their bands and rotations. Each "
-                              "output uses train/, validate/ and test/. Import png/ for the clean "
-                              "images and COCO keypoints. Whole groups can leave a split empty."))
+            editor = SplitRuleEditor(value, rules[name], tabs)
+            self.split_editors[name] = editor
+            self.percentages.append(editor.percentage)
+            tabs.addTab(editor, name.capitalize())
+        tabs.setEnabled(self.split_enabled.isChecked())
+        self.split_enabled.toggled.connect(tabs.setEnabled)
+        self.rotations.setDisabled(self.split_enabled.isChecked())
+        self.split_enabled.toggled.connect(self.rotations.setDisabled)
+        form.addRow(self.note("Every kite includes the target and all retained neighbors. Visible and obscured "
+                              "keypoints count when they fall inside the crop. A target minimum of 4 requires all four."))
+        form.addRow(self.note("Shares must total 100% before rotations and band copies. Crops sharing pixels or a tree "
+                              "stay in one split. Each split keeps only crops that meet its rules."))
     
     def add_sample_settings(self):
         form = self.tab("sampling")
@@ -1679,7 +1757,8 @@ class ExportDialog(QDialog):
             self.columns.addWidget(self.browser, 2)
             for widget in (self.mode, self.raster, self.band_mode, self.single_band, *self.bands, self.stretch):
                 widget.currentIndexChanged.connect(self.browser.schedule)
-            for spin in (self.fixed, self.height_px, self.padding, self.minimum, self.max_area, self.png_size):
+            for spin in (self.fixed, self.height_px, self.padding, self.minimum, self.max_area,
+                         self.png_size, self.edge_width, self.edge_height):
                 spin.valueChanged.connect(self.browser.schedule)
             self.kites.itemChanged.connect(self.browser.schedule)
             self.selected.toggled.connect(self.browser.schedule)
@@ -1711,6 +1790,7 @@ class ExportDialog(QDialog):
             crop_mode=self.mode.currentData(), fixed_size=self.fixed.value(), fixed_height=self.height_px.value() or None,
             padding_fraction=self.padding.value() / 100, min_padding_pixels=self.minimum.value(),
             max_crop_pixels=round(self.max_area.value() * 1_000_000),
+            edge_min_width_px=self.edge_width.value(), edge_min_height_px=self.edge_height.value(),
             rgb_bands=tuple(combo.currentData() for combo in self.bands),
             single_band=self.single_band.currentData() if self.band_mode.currentIndex() == 1 else None,
             separate_bands=self.band_mode.currentIndex() == 2, stretch=self.stretch.currentData(),
@@ -1751,12 +1831,14 @@ class ExportDialog(QDialog):
                     )
             options = replace(crop,
                 output_parent=str(Path(self.output.text().strip()).expanduser().absolute()),
+                run_name=self.run_name.text().strip(),
                 limit=self.limit.value() or None,
                 include_tree_crops=self.include_trees.isChecked(), 
                 tag_fields=tuple(name.strip() for name in self.tag_fields.text().split(",") if name.strip()),
                 webdataset=self.webdataset.isChecked(),
                 shard_size_mib=self.shard_size.value(),
                 split_percentages=tuple(spin.value() for spin in self.percentages) if self.split_enabled.isChecked() else None,
+                split_rules={name: editor.rule() for name, editor in self.split_editors.items()},
                 export_rotations=self.rotations.isChecked(),
                 write_review=self.review.isChecked(), 
                 sample_area_layer_id = (

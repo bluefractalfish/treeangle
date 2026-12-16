@@ -33,7 +33,8 @@ from qgis.core import(
     QgsField, QgsGeometry, QgsPointXY, QgsRectangle, QgsSpatialIndex, QgsVectorFileWriter, )
 
 from .landmarks import LINK_FIELD, ROLES, TreePose, uses_named_roles
-from .splits import split_groups
+from .geometry import axis_length_metres, distance_calculator
+from .splits import KiteInCrop, SPLIT_NAMES, split_groups
 SKELETON = [[1, 3], [3, 2], [2, 4], [4, 1]]
 
 ################ SAMPLE HELPERS ###################################################################
@@ -137,6 +138,24 @@ def png_dimensions(width, height, maximum):
     return max(1, round(width * scale)), max(1, round(height * scale))
 
 
+def png_bbox(label, native_size, png_size):
+    x0, y0, x1, y1 = label["bbox_xyxy_px"]
+    sx, sy = png_size[0] / native_size[0], png_size[1] / native_size[1]
+    return [x0 * sx, y0 * sy, (x1 - x0) * sx, (y1 - y0) * sy]
+
+
+def kites_in_crop(sample, trees, max_edge):
+    native = sample["window"][2:]
+    size = png_dimensions(*native, max_edge)
+    kites = []
+    for number, label in sample["nearby"]:
+        points = sum(inside and visibility > 0 for inside, visibility in
+                     zip(label["keypoints_inside_image"], label["source_visibility"]))
+        width, height = png_bbox(label, native, size)[2:]
+        kites.append(KiteInCrop(label["is_target"], points, trees[number].length_m, max(width, height)))
+    return kites
+
+
 def crown_order(points, canonicalize):
     """left is left while looking from base to tip (pixel y increases down)"""
     if not canonicalize or any(p is None for p in points):
@@ -160,8 +179,7 @@ def coco_annotation(label, image_id, annotation_id, native_size, png_size, canon
             keypoints.extend([min(width, max(0, x)) * sx, min(height, max(0, y)) * sy, visibility[i]])
         else:
             keypoints.extend([0, 0, 0])
-    x0, y0, x1, y1 = label["bbox_xyxy_px"]
-    box = [x0 * sx, y0 * sy, (x1 - x0) * sx, (y1 - y0) * sy]
+    box = png_bbox(label, native_size, png_size)
     if min(box[2:]) <= 0:
         raise ValueError("empty bounding box")
     return {"id": annotation_id, "image_id": image_id, "category_id": 1,
@@ -210,6 +228,7 @@ class Tree:
     named_roles: bool
     kite: object
     explicit_box: bool
+    length_m: float | None = None
 
 
 def plain(value):
@@ -252,7 +271,7 @@ def open_raster(raster):
     world_to_pixel(pixel_to_world([0, 0], transform), transform)
     return source, crs, list(transform)
 
-def tree_from_feature(feature, layer, transform):
+def tree_from_feature(feature, layer, transform, calculator=None):
     """ take qgis feature and convert into Tree class """ 
     attrs = {name: plain(feature[name]) for name in layer.fields().names() if name != LINK_FIELD}
     tree_id = str(attrs.get("tree_id") or "").strip()
@@ -279,7 +298,8 @@ def tree_from_feature(feature, layer, transform):
     return Tree(tree_id, key, points, ring, geometry, attrs, layer.source(), int(feature.id()),
                 layer.crs().toWkt(), mapped.visibility,
                 uses_named_roles(mapped, feature),
-                mapped.kite(), mapped.box is not None)
+                mapped.kite(), mapped.box is not None,
+                axis_length_metres(*pose.points[:2], calculator) if calculator is not None else None)
 
 
 
@@ -326,6 +346,9 @@ def collect_null_areas(project, options, raster_crs, transform, source):
 def collect_trees(project, options, raster_crs, *, allow_edits=False):
     trees, targets, ids, keys, sources = [], [], set(), set(), set()
     index = QgsSpatialIndex()
+    measure_lengths = any(pct and options.split_rules[name].size_measure == "length_m"
+                          and options.split_rules[name].limits_size
+                          for name, pct in zip(SPLIT_NAMES, options.split_percentages or ()))
     for layer_id in options.kite_layer_ids:
         layer = project.mapLayer(layer_id)
         if not is_export_source(layer) or not layer.crs().isValid():
@@ -336,11 +359,12 @@ def collect_trees(project, options, raster_crs, *, allow_edits=False):
             raise ValueError("the same data source is selected twice. choose only one copy")
         sources.add(layer.source())
         transform = QgsCoordinateTransform(layer.crs(), raster_crs, project)
+        calculator = distance_calculator(layer.crs()) if measure_lengths else None
         selected = set(layer.selectedFeatureIds())
         iterator, feature = layer.getFeatures(), QgsFeature()
         try:
             while iterator.nextFeature(feature):
-                tree = tree_from_feature(feature, layer, transform)
+                tree = tree_from_feature(feature, layer, transform, calculator)
                 if tree.tree_id in ids or tree.key.casefold() in keys:
                     raise ValueError(f"duplicate tree ID or output filename: {tree.tree_id!r}")
                 ids.add(tree.tree_id)
@@ -413,6 +437,10 @@ def offset_window(center_x, center_y, size, minimum, maximum, rng, *, height=Non
     top = round(shifted_y - height / 2)
 
     return [left, top, size, height]
+
+def whole_target_in_frame(nearby):
+    return any(label["is_target"] and not label["truncated"] for _, label in nearby)
+
 
 def make_sample(target, 
                 trees,
@@ -500,7 +528,8 @@ def make_sample(target,
         corners = [pixel_to_world(p, crop_transform) for p in bbox_ring([0, 0, width, height])]
         footprint = polygon(corners)
 
-        nearby = [] 
+        nearby, omitted = [], []
+        png_size = png_dimensions(width, height, options.png_max_size)
 
         candidates = index.intersects(footprint.boundingBox())
         
@@ -519,17 +548,18 @@ def make_sample(target,
                         tree_id=tree.tree_id,
                         is_target=tree.tree_id == target.tree_id
                         )
+                if (label["truncated"] and not label["is_target"]
+                        and (options.edge_min_width_px or options.edge_min_height_px)):
+                    w, h = png_bbox(label, (width, height), png_size)[2:]
+                    if w + 1e-7 < options.edge_min_width_px or h + 1e-7 < options.edge_min_height_px:
+                        omitted.append(tree.tree_id)
+                        continue
                 nearby.append((number, label))
-        target_labels = [label for _, label in nearby if label["is_target"]]
         require_whole_target = not preview_clipped if kind == "centered" else not options.allow_partial_trees
-
-        if require_whole_target:
-            if (len(target_labels) != 1 
-                or target_labels[0]["truncated"]
-                ):
-                if kind == "centered":
-                    raise ValueError("target would be missing or truncated")
-                continue 
+        if require_whole_target and not whole_target_in_frame(nearby):
+            if kind == "centered":
+                raise ValueError("TARGET WOULD BE MISSING OR TRUNCATED")
+            continue
 
         return {
                 "sample_id": (
@@ -542,6 +572,7 @@ def make_sample(target,
                 "geotransform": crop_transform,
                 "corners": corners,
                 "padding_clipped": padding_clipped,
+                "omitted_edge_tree_ids": omitted,
                 "nearby": nearby
                 }
 
@@ -871,10 +902,10 @@ def write_vectors(path, trees, used, samples, crs, transform):
         write_vector_layer(path, name, kind, rows, crs, i == 0)
 
 
-def write_split_groups(path, samples, split_export=False):
+def write_split_groups(path, samples, split_export=False, run_id=None):
     if not split_export:
         for sample, group in zip(samples, split_groups(samples)):
-            sample["split_group"] = f"{path.parent.name}_{group}"
+            sample["split_group"] = f"{run_id or path.parent.name}_{group}"
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         fields = ["target_tree_id", "split_group"]

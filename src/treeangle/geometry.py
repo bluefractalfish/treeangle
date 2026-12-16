@@ -196,15 +196,11 @@ def _signed_area(ring: tuple[Point, ...]) -> float:
 
 def measure(base, tip, left, right, crs, *, explicit_box=False) -> KiteMetrics:
     """measure only axes and kite area supported by the placed landmarks."""
-    calculator = _distance_calculator(crs)
+    calculator = distance_calculator(crs)
     height = width = azimuth = wind = direction = area = None
 
-    def length(a, b):
-        if a is None or b is None or a == b:
-            return None
-        return _in_metres(calculator.measureLine(a, b), calculator)
-
-    height, width = length(base, tip), length(left, right)
+    height = axis_length_metres(base, tip, calculator)
+    width = axis_length_metres(left, right, calculator)
     if height is not None:
         azimuth = degrees(calculator.bearing(base, tip)) % 360
         wind = (azimuth + 180) % 360
@@ -224,7 +220,7 @@ def measure(base, tip, left, right, crs, *, explicit_box=False) -> KiteMetrics:
     return KiteMetrics(height, width, azimuth, wind, area, direction)
 
 
-def _distance_calculator(crs: QgsCoordinateReferenceSystem) -> QgsDistanceArea: 
+def distance_calculator(crs: QgsCoordinateReferenceSystem) -> QgsDistanceArea:
     project = QgsProject.instance() 
     if project is None: 
         raise ValueError 
@@ -244,8 +240,10 @@ def _distance_calculator(crs: QgsCoordinateReferenceSystem) -> QgsDistanceArea:
 
     return calculator
 
-def _in_metres(value: float, calculator: QgsDistanceArea) -> float:
-    return calculator.convertLengthMeasurement(value, Qgis.DistanceUnit.Meters)
+def axis_length_metres(a, b, calculator):
+    if a is None or b is None or a == b:
+        return None
+    return calculator.convertLengthMeasurement(calculator.measureLine(a, b), Qgis.DistanceUnit.Meters)
 
 def _area_sqm(value: float, calculator: QgsDistanceArea) -> float: 
     return calculator.convertAreaMeasurement(value, Qgis.AreaUnit.SquareMeters)

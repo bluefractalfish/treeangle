@@ -15,11 +15,11 @@ from .collector import (
         open_raster, collect_trees, display_ranges, write_json, make_sample, write_tiff, 
         make_png, coco_annotation, write_png, write_split_groups, write_vectors, 
         draw_review, new_coco, collect_null_areas, make_null_sample, sample_tags,
-        rotated_sample, write_rotated_tiff, write_band_stack
+        rotated_sample, write_rotated_tiff, write_band_stack, kites_in_crop, whole_target_in_frame
         )
 from .shards import ShardWriter
 from .damage_classes import DAMAGE_FIELDS
-from .splits import SPLIT_NAMES, assign_geographic_splits
+from .splits import SPLIT_NAMES, assign_geographic_splits, rotation_angles
 
 
 def split_folder(split):
@@ -34,12 +34,19 @@ class ExportJob(QObject):
         self.iface, self.options = iface, options
         self.done = self.cancelled = False
         self.source = self.output_dir = None
+        self.export_id = datetime.now(timezone.utc).strftime("run_%y%m%d_%H%M%S_%f")
         self.position = 0
         self.used_windows = set()
         self.rng = random.Random(options.sample_seed)
         self.split_export = options.split_percentages is not None
         self.planning = self.split_export
         self.planned = []
+        self.active_rules = {name: options.split_rules[name] for name, pct in
+                             zip(SPLIT_NAMES, options.split_percentages or ()) if pct}
+        filtered = any(r.limits_size or r.min_keypoints or r.target_min_keypoints
+                       for r in self.active_rules.values())
+        self.eligibility = {} if filtered else None
+        self.filtered_crops = []
         self.cocos = {split: new_coco() for split in (SPLIT_NAMES if self.split_export else (None,))}
         self.shard_writers = {}
         self.file_streams = ("png", "tif", "review") if options.write_review else ("png", "tif")
@@ -95,8 +102,7 @@ class ExportJob(QObject):
             self.ranges = display_ranges(self.source, self.options)
 
             # run name declaration 
-            stamp = datetime.now(timezone.utc).strftime("run_%y%m%d_%H%M%S_%f")
-            directory = Path(self.options.output_parent).expanduser() / stamp
+            directory = Path(self.options.output_parent).expanduser() / (self.options.run_name or self.export_id)
             directory.mkdir(parents=True, exist_ok=False)
             self.output_dir = directory
             (self.output_dir / "INCOMPLETE.txt").write_text(
@@ -111,7 +117,7 @@ class ExportJob(QObject):
                     shard_dir = directory / "shard" / folder
                     shard_dir.mkdir(parents=True)
                     self.shard_writers[split] = ShardWriter(shard_dir, self.options.shard_size_mib * 1024**2)
-            self.run = {"export_id": stamp, "options": asdict(self.options),
+            self.run = {"export_id": self.export_id, "options": asdict(self.options),
                         "raster_source": raster.source(),
                         "raster_crs_wkt": self.crs.toWkt(),
                         "source_geotransform": self.transform,
@@ -152,7 +158,7 @@ class ExportJob(QObject):
                 self.options, 
                 used_windows = self.used_windows, 
                 rng=self.rng, 
-                **({} if kind == "null" else {"kind": kind})
+                **({} if kind == "null" else {"kind": kind, "preview_clipped": self.eligibility is not None})
                 )
 
     def stage_rasters(self, directory, variants):
@@ -183,7 +189,7 @@ class ExportJob(QObject):
                                               "native_label", "coco_order_as_original_p_indices")})
             annotations.append(ann)
         data = {k: sample[k] for k in ("sample_id", "sample_kind", "target_tree_id", "split", "split_group",
-                                        "region_id", "region_attributes", "window", "rotation_clockwise",
+                                        "region_id", "region_attributes", "window", "rotation_clockwise", "omitted_edge_tree_ids",
                                         "geotransform", "corners") if k in sample}
         data.update(images=[dict(preview, file_name=native_name, width=size[0], height=size[1])],
                     annotations=annotations, categories=self.cocos[sample.get("split")]["categories"],
@@ -314,7 +320,8 @@ class ExportJob(QObject):
             staging = Path(temporary)
             for stream in self.file_streams:
                 (staging / stream).mkdir()
-            angles = (0, 90, 180, 270) if self.options.export_rotations else (0,)
+            choice = self.active_rules[split].rotations if split else ("all" if self.options.export_rotations else "none")
+            angles = rotation_angles(choice, self.options.sample_seed, sample["sample_id"])
             variants = [rotated_sample(sample, degrees) for degrees in angles]
             original = self.stage_rasters(staging / "tif", variants)
             crop = gdal.OpenEx(str(original), gdal.OF_RASTER | gdal.OF_READONLY)
@@ -347,12 +354,45 @@ class ExportJob(QObject):
     def export_one(self, number, kind="centered", sample=None):
         if sample is None:
             sample = self.sample_request(number, kind)
-        if sample is not None:
-            if self.planning:
-                self.planned.append((number, kind, sample))
+        if sample is None:
+            return
+        if self.eligibility is not None:
+            kites = kites_in_crop(sample, self.trees, self.options.png_max_size)
+            eligible = [name for name, rule in self.active_rules.items() if rule.accepts(kites)]
+            if not eligible:
+                self.record_filtered(sample, eligible, "no eligible split")
+                return
+            if kind == "centered" and not whole_target_in_frame(sample["nearby"]):
+                self.record_filtered(sample, eligible, "centered target missing or clipped")
+                return
+            self.eligibility[sample["sample_id"]] = eligible
+        if self.planning:
+            self.planned.append((number, kind, sample))
+        else:
+            self.write_sample(sample)
+        self.used_windows.add(tuple(sample["window"]))
+
+    def record_filtered(self, sample, eligible, reason):
+        self.filtered_crops.append({
+            "sample_id": sample["sample_id"], "target_tree_id": sample["target_tree_id"],
+            "eligible_splits": eligible, "reason": reason,
+        })
+
+    def finish_planning(self):
+        assign_geographic_splits([sample for _, _, sample in self.planned],
+                                 self.options.split_percentages, self.export_id, eligibility=self.eligibility)
+        self.requests = []
+        for request in self.planned:
+            sample = request[2]
+            if "split" in sample:
+                self.requests.append(request)
             else:
-                self.write_sample(sample)
-            self.used_windows.add(tuple(sample["window"]))
+                self.record_filtered(sample, self.eligibility[sample["sample_id"]], "geographic group assigned elsewhere")
+        self.planned.clear()
+        self.eligibility = None
+        self.planning = False
+        self.position = 0
+        self.progress.setRange(0, len(self.requests))
 
     def step(self):
         if self.done:
@@ -362,16 +402,11 @@ class ExportJob(QObject):
             return
         if self.position == len(self.requests) and self.planning:
             try:
-                assign_geographic_splits([sample for _, _, sample in self.planned],
-                                         self.options.split_percentages, self.output_dir.name)
+                self.finish_planning()
             except Exception as error:
                 self.errors.append({"stage": "geographic splits", "error": str(error)})
                 self.finish()
                 return
-            self.requests, self.planned = self.planned, []
-            self.planning = False
-            self.position = 0
-            self.progress.setRange(0, len(self.requests))
         if self.position == len(self.requests):
             self.finish()
             return
@@ -410,10 +445,10 @@ class ExportJob(QObject):
                 sample = samples[meta["sample_id"]]
                 if "split_group" in sample and "split_group" not in meta:
                     meta.update(split_group=sample["split_group"],
-                                tags=sample_tags(sample, self.options.tag_fields, self.output_dir.name))
+                                tags=sample_tags(sample, self.options.tag_fields, self.export_id))
                     if split:
                         meta["split"] = split
-                    if self.options.export_rotations:
+                    if split or self.options.export_rotations:
                         meta["rotation_clockwise"] = sample["rotation_clockwise"]
             directory = self.output_dir / "png" / split_folder(split)
             write_json(directory / "_annotations.coco.json", coco)
@@ -422,12 +457,14 @@ class ExportJob(QObject):
             "errors": self.errors, "samples": self.samples}
         if self.split_export:
             manifest["split_counts"] = self.split_counts()
+            manifest["split_crop_counts"] = self.split_counts(originals_only=True)
+            manifest["filtered_crops"] = self.filtered_crops
         write_json(self.output_dir / "manifest.json", manifest)
 
-    def split_counts(self):
+    def split_counts(self, originals_only=False):
         counts = dict.fromkeys((s for s in self.cocos if s), 0)
         for sample in self.samples:
-            if "split" in sample:
+            if "split" in sample and (not originals_only or not sample["rotation_clockwise"]):
                 counts[sample["split"]] += 1
         return counts
 
@@ -445,7 +482,7 @@ class ExportJob(QObject):
         finalized = False
         try:
             if self.output_dir is not None:
-                write_split_groups(self.output_dir / "split_groups.csv", self.samples, self.split_export)
+                write_split_groups(self.output_dir / "split_groups.csv", self.samples, self.split_export, self.export_id)
                 if self.samples:
                     write_vectors(self.output_dir / "kites.gpkg", self.trees, self.used,
                                   self.samples, self.crs, self.transform)
@@ -472,7 +509,8 @@ class ExportJob(QObject):
                 self.iface._treeangle_patch_export = None
             result = {"output_dir": str(self.output_dir or ""), "exported": len(self.samples), "png_images": self.image_count,
                       "failed": len(self.errors), "cancelled": self.cancelled,
-                      "finalized": finalized, "errors": self.errors, "split_counts": self.split_counts()}
+                      "finalized": finalized, "errors": self.errors, "split_counts": self.split_counts(),
+                      "split_crop_counts": self.split_counts(originals_only=True), "filtered": len(self.filtered_crops)}
             for error in self.errors:
                 print(f"TreeAngle export: {error}")
             self.finished.emit(result)

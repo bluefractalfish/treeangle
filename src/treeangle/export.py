@@ -1,6 +1,6 @@
-from dataclasses import dataclass, asdict 
+from dataclasses import dataclass, asdict, field
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import csv 
 import json
 import math
@@ -26,6 +26,7 @@ from qgis.core import(
 
 from .geometry import Kite, Point
 from .jobs import ExportJob 
+from .splits import SPLIT_NAMES, SplitRule, split_rules_from_settings
 
 @dataclass(frozen=True)
 class ExportOptions: 
@@ -69,6 +70,13 @@ class ExportOptions:
     webdataset: bool = False
     shard_size_mib: int = 512
     fixed_height: int | None = None
+    split_rules: dict[str, SplitRule] = field(default_factory=dict)
+    run_name: str = ""
+    edge_min_width_px: float = 0
+    edge_min_height_px: float = 0
+
+    def __post_init__(self):
+        object.__setattr__(self, "split_rules", split_rules_from_settings(self.split_rules))
 
     @property
     def fixed_dimensions(self):
@@ -82,6 +90,19 @@ class ExportOptions:
         """ validate exportOptions and check for logical consistency """
         if not self.raster_id or not self.kite_layer_ids or not self.output_parent:
             raise ValueError(" choose a raster, kite layer, and output folder")
+        if not isinstance(self.run_name, str):
+            raise ValueError("RUN FOLDER NAME MUST BE TEXT")
+        if self.run_name:
+            if (self.run_name in (".", "..") or self.run_name != self.run_name.strip()
+                    or "/" in self.run_name or "\\" in self.run_name or PureWindowsPath(self.run_name).drive
+                    or any(ord(char) < 32 for char in self.run_name)):
+                raise ValueError("ENTER ONE RUN FOLDER NAME WITHOUT A PATH")
+            directory = Path(self.output_parent).expanduser() / self.run_name
+            if directory.exists() or directory.is_symlink():
+                raise ValueError(f"RUN FOLDER ALREADY EXISTS: {directory}")
+        for cutoff in (self.edge_min_width_px, self.edge_min_height_px):
+            if type(cutoff) not in (int, float) or not math.isfinite(cutoff) or cutoff < 0:
+                raise ValueError("EDGE BOX LIMITS MUST BE FINITE AND NONNEGATIVE")
         if self.crop_mode not in {"bbox", "square", "fixed"}:
             raise ValueError("choose a bounding-box, square, or fixed-size crop")
         if self.stretch not in {"percentile", "byte"}:
@@ -113,6 +134,12 @@ class ExportOptions:
                     or any(type(p) not in (int, float) or not 0 <= p <= 100 for p in percentages)
                     or not math.isclose(sum(percentages), 100, rel_tol=0, abs_tol=1e-8)):
                 raise ValueError("TRAIN, VALIDATION AND TEST PERCENTAGES MUST TOTAL 100%")
+            for name, pct in zip(SPLIT_NAMES, percentages):
+                if pct:
+                    try:
+                        self.split_rules[name].validate()
+                    except ValueError as error:
+                        raise ValueError(f"{name.upper()}: {error}") from error
         if self.fixed_height is not None and (type(self.fixed_height) is not int or self.fixed_height < 1):
             raise ValueError("FIXED CROP HEIGHT MUST BE A POSITIVE INTEGER")
         if self.crop_mode == "fixed" and math.prod(self.fixed_dimensions) > self.max_crop_pixels:

@@ -338,6 +338,8 @@ class CropBrowser(QWidget):
             self.locate.setEnabled(True)
             details = (f"{width} × {height} source px   ·   {size[0]} × {size[1]} PNG px"
                        f"   ·   {len(annotations)} mapped trees")
+            if sample.get("omitted_edge_tree_ids"):
+                details += f"   ·   {len(sample['omitted_edge_tree_ids'])} edge boxes omitted"
             if request.clipped:
                 details += "\nThe centered export skips this tree because the target crosses the crop edge."
             if coverage == 0:

@@ -65,6 +65,7 @@ from .export import export_training_pairs
 from .geometry import measure
 from .landmarks import TreePose
 from .review import import_review
+from .selection import KiteSelectionTool
 from .layers import (
     RasterSource,
     add_feature_now,
@@ -124,6 +125,7 @@ class TreeAnglePlugin:
         # tools 
         self.capture_tool = None 
         self.edit_tool = None 
+        self.selection_tool: KiteSelectionTool | None = None
         self.history_dock: TreeDock | None = None 
         self._watched_annotation_layer: QgsVectorLayer | None = None 
         self.exposure_dropdown: QComboBox | None = None
@@ -140,6 +142,8 @@ class TreeAnglePlugin:
         self.edit_action: QAction | None = None 
         self.apply_class_action: QAction | None = None 
         self.select_action: QAction | None = None  
+        self.deselect_action: QAction | None = None
+        self.selected_count_label: QLabel | None = None
         self.export_action = None 
         self._export_job = None 
         self._export_dialog = None
@@ -161,7 +165,7 @@ class TreeAnglePlugin:
         self.toolbar.setObjectName("TreeAngleTools")
         
         self.attribute_toolbar = self.iface.addToolBar(
-                "kite_attributes"
+                "KITE ATTRIBUTES"
                 )
         self.attribute_toolbar.setObjectName(
                 "TreeAngleAttributeTools"
@@ -185,9 +189,9 @@ class TreeAnglePlugin:
         self.initSelector() 
         # 
 
-        self._create_action("Browse centered crops", self.show_crop_browser)
+        self._create_action("BROWSE CENTERED CROPS", self.show_crop_browser)
         self.export_action = self._create_action(
-                "EXPORT_KITES>", 
+                "EXPORT KITES",
                 self.show_export_dialog
                 )
         self._create_action("IMPORT ROBOFLOW REVIEW", self.import_roboflow_review)
@@ -196,7 +200,7 @@ class TreeAnglePlugin:
         #=============================================#
 
         self.tree_count_label = QLabel(
-            "[0]",
+            "Trees: 0",
             self.toolbar,
         )
         self.tree_count_label.setContentsMargins(
@@ -290,7 +294,7 @@ class TreeAnglePlugin:
         )
 
         self.apply_fields_action = QAction(
-                "APPLY_FIELDS", 
+                "APPLY FIELDS",
                 self.iface.mainWindow()
                 )
 
@@ -305,22 +309,35 @@ class TreeAnglePlugin:
         self.actions.append(self.apply_fields_action)
 
 
-    def initSelector(self) -> None: 
-        native_select = self.iface.actionSelect()
-
+    def initSelector(self) -> None:
+        self.selection_tool = KiteSelectionTool(self.canvas)
         self.select_action = self._create_action(
-                "SELECT_KITES>", 
-                self.activate_selection, 
-                )
+            "SELECT KITES", self.activate_selection, checkable=True,
+        )
+        self.select_action.setToolTip("Click a kite to toggle it. Drag a rectangle to add kites.")
+        self.selection_tool.setAction(self.select_action)
+        self.deselect_action = self._create_action("DESELECT ALL KITES", self.selection_tool.clear_selection)
+        self.selected_count_label = QLabel(self.toolbar)
+        self.selected_count_label.setContentsMargins(5, 0, 5, 0)
+        self.selected_count_label.setToolTip("Selected kites on the active layer")
+        self.toolbar.addWidget(self.selected_count_label)
+        self.selection_tool.count_changed.connect(self._show_selection_count)
+        self.iface.currentLayerChanged.connect(self.selection_tool.set_layer)
+        self.selection_tool.set_layer(self.iface.activeLayer())
+
+    def _show_selection_count(self, count: int) -> None:
+        self.selected_count_label.setText(f"Selected kites: {count}")
+        self.deselect_action.setEnabled(count > 0)
+
     def initAnnotator(self) -> None: 
         self.capture_action = self._create_action(
-                "+ANNOTATE", 
+                "ANNOTATE",
                 self.activate_capture, 
                 checkable=True
                 )
     def initGPKGCreation(self) -> None: 
         self.create_action = self._create_action(
-                ">OPEN_GPKG", 
+                "OPEN GPKG",
                 self.create_annotation_layer
                 )
     def initDamageClasses(self) -> None: 
@@ -329,7 +346,7 @@ class TreeAnglePlugin:
             return 
 
         self.create_class_action = self._create_action(
-                "+CREATE_CLASS", 
+                "CREATE CLASS",
                 self.create_damage_class 
                 ) 
         self.damage_dropdown = QComboBox(self.toolbar)
@@ -346,22 +363,22 @@ class TreeAnglePlugin:
         self._refresh_damage_dropdown() 
 
         self.edit_class_action = self._create_action(
-                "EDIT_CLASS<", 
+                "EDIT CLASS",
                 self.edit_damage_class,
                 ) 
         self.delete_class_action = self._create_action(
-                "-DELETE_CLASS", 
+                "DELETE CLASS",
                 self.delete_damage_class
                 )
 
         self.apply_class_action = self._create_action(
-            ">APPLY_CLASS",
+            "APPLY CLASS",
             self.apply_active_class_to_selection,
                 )
 
     def initEditor(self) -> None: 
         self.edit_action = self._create_action(
-                "EDIT_POINTS<", 
+                "EDIT POINTS",
                 self.activate_edit, 
                 checkable=True 
                 )  
@@ -382,6 +399,13 @@ class TreeAnglePlugin:
             job.cancel()
 
         self._export_job = None
+
+        if self.selection_tool is not None:
+            self.iface.currentLayerChanged.disconnect(self.selection_tool.set_layer)
+            if self.canvas.mapTool() is self.selection_tool:
+                self.canvas.unsetMapTool(self.selection_tool)
+            self.selection_tool.clean_up()
+            self.selection_tool = None
 
         if (
                 self.capture_tool 
@@ -431,6 +455,7 @@ class TreeAnglePlugin:
         watched = self._watched_annotation_layer
 
         if watched is not None:
+            watched.willBeDeleted.disconnect(self._annotation_layer_removed)
             try:
                 watched.featureAdded.disconnect(
                     self._feature_count_changed
@@ -593,7 +618,11 @@ class TreeAnglePlugin:
             f"output: {result['output_dir']}"
         )
         if result.get("split_counts"):
-            message += "\n" + ", ".join(f"{split} {count}" for split, count in result["split_counts"].items())
+            message += "\n" + ", ".join(
+                f"{split} {result['split_crop_counts'][split]} originals / {count} orientations"
+                for split, count in result["split_counts"].items())
+        if result.get("filtered"):
+            message += f"\n{result['filtered']} crops excluded by split rules. See manifest.json for details."
 
         if result["errors"]:
             message += (
@@ -674,29 +703,23 @@ class TreeAnglePlugin:
                 )
         return edited_class 
     
-    def activate_selection(self, _checked: bool = False) -> None: 
-        """ activates qgis selection for the kite polygon layer """
+    def activate_selection(self, checked: bool = True) -> None:
+        if not checked:
+            if self.canvas.mapTool() is self.selection_tool:
+                self.canvas.unsetMapTool(self.selection_tool)
+            return
 
         layer = self._current_annotation_layer()
 
-        if layer is None: 
-            self._message(
-                    "open or select a TreeAngle kite layer first", error=True
-                    )
-            return 
+        if layer is None:
+            self._set_checked(self.select_action, False)
+            self._message("OPEN OR SELECT A TREEANGLE KITE LAYER FIRST", error=True)
+            return
 
         self._set_annotation_layer(layer)
         self.iface.setActiveLayer(layer)
-
-        self._set_checked(self.capture_action, False)
-        self._set_checked(self.edit_action, False)
-
-        # switch to QGS selection tool 
-        self.iface.actionSelect().trigger()
-        self._message(
-                "click or drag to select kites"
-                " then choose a damage class and click APPLY CLASS"
-                )
+        self.canvas.setMapTool(self.selection_tool)
+        self._message("Click a kite to select or deselect it. Drag a rectangle to add kites.")
 
     def apply_active_class_to_selection(self, _checked: bool = False) -> None: 
         """ apply the class and selected optional values """
@@ -1338,6 +1361,7 @@ class TreeAnglePlugin:
         previous = self._watched_annotation_layer
 
         if previous is not None and previous is not layer:
+            previous.willBeDeleted.disconnect(self._annotation_layer_removed)
             try:
                 previous.featureAdded.disconnect(
                     self._feature_count_changed
@@ -1355,6 +1379,7 @@ class TreeAnglePlugin:
         self.annotation_layer = layer 
 
         if previous is not layer:
+            layer.willBeDeleted.connect(self._annotation_layer_removed)
             layer.featureAdded.connect(
                 self._feature_count_changed
             )
@@ -1368,6 +1393,12 @@ class TreeAnglePlugin:
         if self.history_dock is not None: 
             self.history_dock.set_layer(layer)
 
+    def _annotation_layer_removed(self) -> None:
+        self._watched_annotation_layer = None
+        self.annotation_layer = None
+        self._refresh_tree_count()
+        if self.history_dock is not None:
+            self.history_dock.set_layer(None)
 
     def _feature_count_changed(
         self,
@@ -1426,7 +1457,7 @@ class TreeAnglePlugin:
         )
 
         self.tree_count_label.setText(
-            f"(trees: {count})"
+            f"Trees: {count}"
         ) 
 
     def _refresh_tree_history(
