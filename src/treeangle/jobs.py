@@ -12,7 +12,7 @@ from qgis.PyQt.QtWidgets import QProgressDialog
 from qgis.core import QgsProject
 
 from .collector import (
-        open_raster, collect_trees, display_ranges, write_json, make_sample, write_tiff, 
+        CROWN_RULE, open_raster, collect_trees, display_ranges, write_json, make_sample, write_tiff,
         make_png, coco_annotation, write_png, write_split_groups, write_vectors, 
         draw_review, new_coco, collect_null_areas, make_null_sample, sample_tags,
         rotated_sample, write_rotated_tiff, write_band_stack, kites_in_crop, whole_target_in_frame
@@ -118,6 +118,7 @@ class ExportJob(QObject):
                     shard_dir.mkdir(parents=True)
                     self.shard_writers[split] = ShardWriter(shard_dir, self.options.shard_size_mib * 1024**2)
             self.run = {"export_id": self.export_id, "options": asdict(self.options),
+                        "crown_rule": CROWN_RULE,
                         "raster_source": raster.source(),
                         "raster_crs_wkt": self.crs.toWkt(),
                         "source_geotransform": self.transform,
@@ -184,12 +185,12 @@ class ExportJob(QObject):
         annotations = []
         for link in sample["annotations"]:
             ann, _ = coco_annotation(link["native_label"], sample["image_id"], link["annotation_id"],
-                                     size, size, self.options.canonicalize_sides)
+                                     size, size)
             ann.update({k: link[k] for k in ("tree_id", "is_target", "truncated", "attributes",
                                               "native_label", "coco_order_as_original_p_indices")})
             annotations.append(ann)
         data = {k: sample[k] for k in ("sample_id", "sample_kind", "target_tree_id", "split", "split_group",
-                                        "region_id", "region_attributes", "window", "rotation_clockwise", "omitted_edge_tree_ids",
+                                        "region_id", "region_attributes", "window", "rotation_clockwise", "omitted_edge_tree_ids", "context_tree_ids",
                                         "geotransform", "corners") if k in sample}
         data.update(images=[dict(preview, file_name=native_name, width=size[0], height=size[1])],
                     annotations=annotations, categories=self.cocos[sample.get("split")]["categories"],
@@ -214,7 +215,7 @@ class ExportJob(QObject):
         for number, label in sample.pop("nearby"):
             annotation_id = first_annotation_id + len(annotations)
             ann, order = coco_annotation(label, image_id, annotation_id, sample["tif_size"],
-                                         size, self.options.canonicalize_sides)
+                                         size)
             ann["tree_id"] = label["tree_id"]
             attrs = self.trees[number].attributes
             ann["attributes"] = {name: attrs[name] for name in DAMAGE_FIELDS if attrs.get(name) is not None}

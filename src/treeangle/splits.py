@@ -1,5 +1,6 @@
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
+from bisect import bisect_left
 from itertools import accumulate, permutations
 import math
 import random
@@ -98,7 +99,7 @@ def split_rules_from_settings(settings):
 
 
 def split_groups(samples):
-    """group crops connected by shared pixels, trees or null sampling polygons."""
+    """group crops connected by shared pixels, trees, tree halos or null sampling polygons."""
     parents = list(range(len(samples)))
 
     def root(i):
@@ -123,11 +124,7 @@ def split_groups(samples):
                 join(i, j)
         active.append(i)
 
-        links = (label for _, label in sample["nearby"]) if "nearby" in sample else sample.get("annotations", ())
-        keys = [("tree", link["tree_id"]) for link in links]
-        keys.extend(("tree", tree_id) for tree_id in sample.get("omitted_edge_tree_ids", ()))
-        if sample.get("target_tree_id"):
-            keys.append(("tree", sample["target_tree_id"]))
+        keys = [("tree", tree_id) for tree_id in sorted(sample_tree_ids(sample))]
         if "region_id" in sample:
             keys.append(("region", sample["region_id"]))
         for key in keys:
@@ -139,58 +136,82 @@ def split_groups(samples):
     return [f"group_{root(i):06d}" for i in range(len(samples))]
 
 
-def _constrained_groups(groups, ordered, preferred, percentages, eligibility):
-    counts = {group: Counter(name for sample in members for name in eligibility[sample["sample_id"]])
-              for group, members in groups.items()}
-    if all(counts[group][preferred[group]] == len(members) for group, members in groups.items()):
-        return preferred
-    total = sum(max(by_split.values()) for by_split in counts.values())
-    goals = {name: total * pct / 100 for name, pct in zip(SPLIT_NAMES, percentages) if pct > 0}
-    assigned = {}
-    # reserve a compatible group for each requested split when distinct groups are available
-    choices = {}
-    for name in goals:
-        def priority(group):
-            kept = counts[group][name]
-            return len(counts[group]), len(groups[group]) - kept, preferred[group] != name, abs(goals[name] - kept)
+def sample_tree_ids(sample):
+    """every tree whose pixels can appear in a crop: labeled, omitted at the edge, halo or target."""
+    links = (label for _, label in sample["nearby"]) if "nearby" in sample else sample.get("annotations", ())
+    ids = {str(link["tree_id"]) for link in links}
+    ids.update(str(t) for t in sample.get("omitted_edge_tree_ids", ()))
+    ids.update(str(t) for t in sample.get("context_tree_ids", ()))
+    if sample.get("target_tree_id"):
+        ids.add(str(sample["target_tree_id"]))
+    return ids
 
-        choices[name] = sorted((group for group in ordered if counts[group][name]), key=priority)
 
-    def reserve(name, seen):
-        for group in choices[name]:
-            if group in seen:
-                continue
-            seen.add(group)
-            if group not in assigned or reserve(assigned[group], seen):
-                assigned[group] = name
-                return True
-        return False
+def verify_no_tree_bleed(samples):
+    """raise if any tree reaches crops in more than one split."""
+    owner = {}
+    for sample in samples:
+        split = sample.get("split")
+        if not split:
+            continue
+        for tree_id in sample_tree_ids(sample):
+            first = owner.setdefault(tree_id, split)
+            if first != split:
+                raise ValueError(f"TREE {tree_id} APPEARS IN BOTH {first.upper()} AND {split.upper()}")
 
-    for name in sorted(goals, key=lambda n: (len(choices[n]), -goals[n])):
-        reserve(name, set())
-    actual = Counter()
-    for group, name in assigned.items():
-        actual[name] += counts[group][name]
-    remaining = [group for group in ordered if group not in assigned]
-    for group in sorted(remaining, key=lambda g: len(counts[g])):
-        # compare the reduction in squared count error relative to each split's requested size
-        def score(name):
-            kept = counts[group][name]
-            gain = kept * (2 * (goals[name] - actual[name]) - kept) / goals[name]
-            return gain, kept, name == preferred[group], -SPLIT_NAMES.index(name)
 
-        name = max(counts[group], key=score)
-        assigned[group] = name
-        actual[name] += counts[group][name]
-    return assigned
+def _band_blocks(ordered, kept, targets):
+    """cut the ordered groups into one contiguous band per split.
+
+    kept[group][name] counts the group's crops that the split would keep. each band
+    order is tried, and the cuts minimize the summed squared shortfall or excess of
+    kept crops relative to each split's target.
+    """
+    n = len(ordered)
+    # when groups are scarce, fill the largest requested splits first
+    names = sorted(targets, key=targets.get, reverse=True)[:n]
+    prefix = {name: list(accumulate((kept[g][name] for g in ordered), initial=0)) for name in names}
+
+    def cost(name, start, end):
+        miss = prefix[name][end] - prefix[name][start] - targets[name]
+        return miss * miss / targets[name]
+
+    def nearest(name, start, goal, low, high):
+        # cut indices in [low, high] whose cumulative count from start lies closest to goal
+        i = bisect_left(prefix[name], prefix[name][start] + goal, low, high + 1)
+        return {min(max(j, low), high) for j in (i - 1, i)}
+
+    best_error, best = math.inf, None
+    for order in permutations(names):
+        if len(order) == 1:
+            options = [(0, n)]
+        elif len(order) == 2:
+            options = [(0, c, n) for c in range(1, n)]
+        else:
+            first, middle, last = order
+            options = []
+            for i in range(1, n - 1):
+                tail_goal = prefix[last][n] - prefix[last][i] - targets[last]
+                for j in sorted(nearest(middle, i, targets[middle], i + 1, n - 1) | nearest(last, i, tail_goal, i + 1, n - 1)):
+                    options.append((0, i, j, n))
+        for cuts in options:
+            error = sum(cost(name, a, b) for name, a, b in zip(order, cuts, cuts[1:]))
+            if error < best_error:
+                best_error, best = error, list(zip(order, cuts, cuts[1:]))
+    return best
 
 
 def assign_geographic_splits(samples, percentages, run_name, *, eligibility=None):
-    """assign whole groups to geographic bands, targeting percentages of crops."""
+    """assign whole groups to contiguous geographic bands, one band per split.
+
+    groups are closed under shared pixels, labeled trees, edge-omitted trees, tree
+    halos and null sampling polygons, so no tree reaches two splits. eligibility only
+    decides which crops a band keeps; it never moves a group out of its band.
+    """
+    for sample in samples:
+        sample.pop("split", None)
+        sample.pop("split_group", None)
     if eligibility is not None:
-        for sample in samples:
-            sample.pop("split", None)
-            sample.pop("split_group", None)
         samples = [s for s in samples if eligibility[s["sample_id"]]]
     if not samples:
         return
@@ -207,31 +228,18 @@ def assign_geographic_splits(samples, percentages, run_name, *, eligibility=None
             for axis in (0, 1)
         )
     xs, ys = zip(*centers.values())
+    # band along the longer extent of the sampled area
     axis = 0 if max(xs) - min(xs) >= max(ys) - min(ys) else 1
     ordered = sorted(groups, key=lambda g: (centers[g][axis], centers[g][1 - axis]))
-    counts = list(accumulate((len(groups[g]) for g in ordered), initial=0))
+
+    def keeps(sample, name):
+        return eligibility is None or name in eligibility[sample["sample_id"]]
 
     targets = {name: len(samples) * pct / 100 for name, pct in zip(SPLIT_NAMES, percentages) if pct > 0}
-    # when groups are scarce, fill the largest requested splits first
-    enabled = sorted(targets, key=targets.get, reverse=True)[:len(ordered)]
-    best_error = float("inf")
-    # try each geographic order so a large group at either end can belong to any split
-    for order in permutations(enabled):
-        cuts = [0]
-        for index, name in enumerate(order[:-1], start=1):
-            last = len(ordered) - (len(order) - index)
-            goal = counts[cuts[-1]] + targets[name]
-            cuts.append(min(range(cuts[-1] + 1, last + 1), key=lambda i: abs(counts[i] - goal)))
-        cuts.append(len(ordered))
-        blocks = list(zip(order, cuts, cuts[1:]))
-        error = sum((counts[end] - counts[start] - targets[name]) ** 2 for name, start, end in blocks)
-        if error < best_error:
-            best_error, best_blocks = error, blocks
-
-    assigned = {g: name for name, start, end in best_blocks for g in ordered[start:end]}
-    if eligibility is not None:
-        assigned = _constrained_groups(groups, ordered, assigned, percentages, eligibility)
-    for group, name in assigned.items():
-        for sample in groups[group]:
-            if eligibility is None or name in eligibility[sample["sample_id"]]:
-                sample["split"] = name
+    kept = {g: {name: sum(keeps(s, name) for s in groups[g]) for name in targets} for g in ordered}
+    for name, start, end in _band_blocks(ordered, kept, targets):
+        for group in ordered[start:end]:
+            for sample in groups[group]:
+                if keeps(sample, name):
+                    sample["split"] = name
+    verify_no_tree_bleed(samples)

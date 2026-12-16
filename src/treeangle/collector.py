@@ -36,6 +36,12 @@ from .landmarks import LINK_FIELD, ROLES, TreePose, uses_named_roles
 from .geometry import axis_length_metres, distance_calculator
 from .splits import KiteInCrop, SPLIT_NAMES, split_groups
 SKELETON = [[1, 3], [3, 2], [2, 4], [4, 1]]
+# recorded in run.json so review imports know every crown slot pair was ordered by crown_order
+CROWN_RULE = "left_then_right_of_base_to_tip_in_image_pixels"
+# a kite polygon undercuts the real crown, so each tree also owns a halo: its footprint's
+# bounding box grown by this fraction of its longest side. any crop touching the halo is
+# kept in the tree's split group, and null crops must avoid every halo.
+TREE_HALO_FRACTION = 0.10
 
 ################ SAMPLE HELPERS ###################################################################
 
@@ -156,21 +162,41 @@ def kites_in_crop(sample, trees, max_edge):
     return kites
 
 
-def crown_order(points, canonicalize):
-    """left is left while looking from base to tip (pixel y increases down)"""
-    if not canonicalize or any(p is None for p in points):
-        return [0, 1, 2, 3]
-    (x0, y0), (x1, y1), left, right = points
-    side = lambda p: (x1 - x0) * (p[1] - y0) - (y1 - y0) * (p[0] - x0)
-    return [0, 1, 2, 3] if side(left) < 0 else [0, 1, 3, 2]
+def crown_order(points):
+    """slot order putting the left crown point in slot 2 and the right in slot 3.
+
+    left and right are judged in image pixels (y increases down) while looking
+    from base to tip. a negative cross product of base->tip and base->point lies
+    on the left. needs base and tip; one missing crown point is placed by its side.
+    """
+    identity = [0, 1, 2, 3]
+    base, tip, first, second = points
+    if base is None or tip is None or (first is None and second is None):
+        return identity
+    def side(p):
+        return (tip[0] - base[0]) * (p[1] - base[1]) - (tip[1] - base[1]) * (p[0] - base[0])
+    if first is not None and second is not None:
+        a, b = side(first), side(second)
+        # the point further to the left belongs in the left slot
+        return identity if a <= b else [0, 1, 3, 2]
+    s = side(first if first is not None else second)
+    if s == 0:
+        return identity
+    # a lone right point stored as left, or a lone left point stored as right, moves slots
+    wrong = s > 0 if first is not None else s < 0
+    return [0, 1, 3, 2] if wrong else identity
 
 
 def coco_annotation(label, image_id, annotation_id, native_size, png_size, canonicalize=True):
-    """convert a TIFF-relative label to a PNG-relative COCO pose annotation"""
+    """convert a TIFF-relative label to a PNG-relative COCO pose annotation.
+
+    crown points are always ordered left then right relative to base->tip.
+    canonicalize=False exists only so old review runs can replay their stored order.
+    """
     width, height = native_size
     sx, sy = png_size[0] / width, png_size[1] / height
     points = label["keypoints_px_p0_p1_p2_p3"]
-    order = crown_order(points, canonicalize and not label.get("named_roles"))
+    order = crown_order(points) if canonicalize else [0, 1, 2, 3]
     visibility = label.get("source_visibility", (2, 2, 2, 2))
     keypoints = []
     for i in order:
@@ -229,6 +255,7 @@ class Tree:
     kite: object
     explicit_box: bool
     length_m: float | None = None
+    halo: object = None
 
 
 def plain(value):
@@ -271,6 +298,13 @@ def open_raster(raster):
     world_to_pixel(pixel_to_world([0, 0], transform), transform)
     return source, crs, list(transform)
 
+def tree_halo(geometry, fraction=TREE_HALO_FRACTION):
+    """axis aligned box around a tree footprint, grown to cover crown pixels outside the kite."""
+    box = QgsRectangle(geometry.boundingBox())
+    box.grow(fraction * max(box.width(), box.height()))
+    return QgsGeometry.fromRect(box)
+
+
 def tree_from_feature(feature, layer, transform, calculator=None):
     """ take qgis feature and convert into Tree class """ 
     attrs = {name: plain(feature[name]) for name in layer.fields().names() if name != LINK_FIELD}
@@ -299,7 +333,8 @@ def tree_from_feature(feature, layer, transform, calculator=None):
                 layer.crs().toWkt(), mapped.visibility,
                 uses_named_roles(mapped, feature),
                 mapped.kite(), mapped.box is not None,
-                axis_length_metres(*pose.points[:2], calculator) if calculator is not None else None)
+                axis_length_metres(*pose.points[:2], calculator) if calculator is not None else None,
+                tree_halo(geometry))
 
 
 
@@ -373,7 +408,8 @@ def collect_trees(project, options, raster_crs, *, allow_edits=False):
                 trees.append(tree)
                 item = QgsFeature()
                 item.setId(number)
-                item.setGeometry(tree.geometry)
+                # the halo covers the footprint, so one index serves exact and halo queries
+                item.setGeometry(tree.halo)
                 if not index.addFeature(item):
                     raise RuntimeError("could not index a kite")
                 if not options.selected or feature.id() in selected:
@@ -528,7 +564,7 @@ def make_sample(target,
         corners = [pixel_to_world(p, crop_transform) for p in bbox_ring([0, 0, width, height])]
         footprint = polygon(corners)
 
-        nearby, omitted = [], []
+        nearby, omitted, context = [], [], []
         png_size = png_dimensions(width, height, options.png_max_size)
 
         candidates = index.intersects(footprint.boundingBox())
@@ -536,6 +572,9 @@ def make_sample(target,
         for number in sorted(candidates):
             tree = trees[number]
             if not tree.geometry.intersects(footprint):
+                # unlabeled crown pixels near the kite still tie this crop to the tree's split
+                if tree.halo.intersects(footprint):
+                    context.append(tree.tree_id)
                 continue
             label = pixel_label(
                     tree.points,
@@ -543,7 +582,9 @@ def make_sample(target,
                     crop_transform, width, height, tree.visibility, tree.named_roles
                     )
             x0, y0, x1, y1 = label["bbox_xyxy_px"]
-            if x1 > x0 and y1 > y0:
+            if not (x1 > x0 and y1 > y0):
+                context.append(tree.tree_id)
+            else:
                 label.update(
                         tree_id=tree.tree_id,
                         is_target=tree.tree_id == target.tree_id
@@ -573,6 +614,7 @@ def make_sample(target,
                 "corners": corners,
                 "padding_clipped": padding_clipped,
                 "omitted_edge_tree_ids": omitted,
+                "context_tree_ids": context,
                 "nearby": nearby
                 }
 
@@ -608,7 +650,7 @@ def make_null_sample(areas,
         if not area["geometry"].contains(footprint):
             continue 
         if any(
-                trees[n].geometry.intersects(footprint) 
+                trees[n].halo.intersects(footprint)
                 for n in index.intersects(footprint.boundingBox())
                 ):
             continue 

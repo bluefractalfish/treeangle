@@ -330,7 +330,7 @@ class CropBrowser(QWidget):
             sample = request.sample
             width, height = sample["window"][2:]
             size = (image.width(), image.height())
-            annotations = [coco_annotation(label, 1, i, (width, height), size, request.options.canonicalize_sides)[0]
+            annotations = [coco_annotation(label, 1, i, (width, height), size)[0]
                            for i, (_, label) in enumerate(sample["nearby"], 1)]
             self.sample, self.image, self.annotations = sample, image, annotations
             self.show_overlay()

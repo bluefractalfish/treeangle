@@ -92,12 +92,13 @@ class Kite:
         coordinate_scale = max(major_length, minor_length)
         cross_tolerance = max(coordinate_scale * coordinate_scale * 1.0e-12, 1.0e-30)
 
-        r_side = _cross(self.p0, self.p1, self.p2)
-        l_side = _cross(self.p0,self.p1, self.p3) 
+        # side of the base->tip axis for each crown point; export orders left/right from these
+        p2_side = _cross(self.p0, self.p1, self.p2)
+        p3_side = _cross(self.p0, self.p1, self.p3)
 
-        if abs(l_side) <= cross_tolerance or abs(r_side) <= cross_tolerance:
+        if abs(p2_side) <= cross_tolerance or abs(p3_side) <= cross_tolerance:
             raise ValueError("major minor axis cannot be parallell")
-        if l_side * r_side >= 0.0:
+        if p2_side * p3_side >= 0.0:
             raise ValueError("crown must span major axis")
         
         intersection = _segment_intersection(self.p0, self.p1, self.p2, self.p3) 

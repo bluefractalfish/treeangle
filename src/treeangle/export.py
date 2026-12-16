@@ -49,7 +49,6 @@ class ExportOptions:
     rgb_bands: tuple[int, int, int] = (1,2,3) 
     stretch: str = "percentile"
     png_max_size: int = 0 # 0 = native size, else downsampled only 
-    canonicalize_sides: bool = True
     write_review: bool = True
 
     # other options - noncentered trees, empty patches 

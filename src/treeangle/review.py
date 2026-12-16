@@ -16,7 +16,7 @@ from qgis.core import (
     QgsPointXY, QgsProject, QgsSpatialIndex, QgsVectorFileWriter, QgsVectorLayer,
 )
 
-from .collector import bbox_ring, coco_annotation, pixel_bbox, pixel_to_world, world_to_pixel
+from .collector import CROWN_RULE, bbox_ring, coco_annotation, crown_order, pixel_bbox, pixel_to_world, world_to_pixel
 from .damage_classes import DAMAGE_FIELDS
 from .geometry import measure
 from .landmarks import BOX_FIELD, LINK_FIELD, ROLES, TreePose, uses_named_roles, value
@@ -107,6 +107,8 @@ class CropView:
         self.to_layer, self.to_raster = to_layer, to_raster
         self.original = {}
         self.native_labels = {}
+        # runs under the current rule ordered every crown pair by side, not by stored slot
+        self.crown_rule = run.get("crown_rule") == CROWN_RULE
         for link in sample["annotations"]:
             ann, order = coco_annotation(link["native_label"], 0, 0, native, self.size,
                                          run["options"].get("canonicalize_sides", True))
@@ -211,8 +213,15 @@ def apply_observation(record, view, label, native_id, roles, attributes, new):
     before = record.baseline(view)
     pose = record.pose
     points, flags = list(pose.points), list(pose.visibility)
-    order = view.original.get(record.tree_id, (None, range(4)))[1]
-    if not record.named_roles and list(order) != list(range(4)):
+    if view.crown_rule:
+        # derive the slot order from the pose as it is now, so an earlier import that
+        # already stored the crown in canonical order is not swapped back
+        order = crown_order([view.pixel(p) if p is not None else None for p in points])
+    else:
+        order = view.original.get(record.tree_id, (None, range(4)))[1]
+        if record.named_roles:
+            order = range(4)
+    if list(order) != list(range(4)):
         points = [points[i] for i in order]
         flags = [flags[i] for i in order]
     edited = False

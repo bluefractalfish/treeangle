@@ -1536,9 +1536,6 @@ class ExportDialog(QDialog):
         self.png_size = self.integer(0, 4096, self.saved.get("png_max_size", 0), " px")
         self.png_size.setSpecialValueText("native_crop")
         form.addRow("max PNG edge", self.png_size)
-        self.sides = self.check("l_crown/r_crown consistent relative to base->tip",
-                                self.saved.get("canonicalize_sides", True))
-        form.addRow(self.sides)
         self.review = self.check("save drawn review images", self.saved.get("write_review", True))
         form.addRow(self.review)
         self.rotations = self.check("include 90°, 180° and 270° clockwise rotations for unsplit exports",
@@ -1762,7 +1759,6 @@ class ExportDialog(QDialog):
                 spin.valueChanged.connect(self.browser.schedule)
             self.kites.itemChanged.connect(self.browser.schedule)
             self.selected.toggled.connect(self.browser.schedule)
-            self.sides.toggled.connect(self.browser.schedule)
             screen = self.screen().availableGeometry()
             self.resize(min(screen.width(), max(self.width(), 1080)), self.height())
         self.browser.schedule()
@@ -1794,7 +1790,7 @@ class ExportDialog(QDialog):
             rgb_bands=tuple(combo.currentData() for combo in self.bands),
             single_band=self.single_band.currentData() if self.band_mode.currentIndex() == 1 else None,
             separate_bands=self.band_mode.currentIndex() == 2, stretch=self.stretch.currentData(),
-            png_max_size=self.png_size.value(), canonicalize_sides=self.sides.isChecked())
+            png_max_size=self.png_size.value())
 
     def accept(self):
         """ reads raster, kite layers, crop_dimensions, output_folder, and png settings. stores in exportOptions """ 
